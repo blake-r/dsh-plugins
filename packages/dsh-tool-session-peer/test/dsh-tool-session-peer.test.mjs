@@ -158,6 +158,19 @@ test("session_send addresses a live peer by id without listing or reading other 
   assert.equal(state.queries.listSessions, 0);
 });
 
+test("a delivered peer message names the sender once and addresses it once", async () => {
+  const sender = agent("sender", "Пропадают инструменты MCP в сессии");
+  const recipient = agent("recipient", "Брокер T-Invest");
+  const { tools } = setup({ sender, peers: [recipient] });
+
+  await tools.get("session_send").execute({ target: "recipient", message: "Сводка" }, { agent: sender });
+
+  const body = recipient.calls[0][1].content[0].text;
+  assert.ok(body.startsWith('[peer message from session "Пропадают инструменты MCP в сессии"]'));
+  assert.ok(body.endsWith('To answer, call session_send with target "sender".'));
+  assert.equal(body.split("sender").length - 1, 1);
+});
+
 test("session_send resolves an exact live title without reading session files", async () => {
   const sender = agent("sender", "Sender");
   const recipient = agent("recipient", "Биржевой аналитик");

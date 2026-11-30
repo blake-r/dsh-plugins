@@ -320,7 +320,7 @@ function resolveTarget(ctx, sender, raw) {
 
 /** Build the model-visible body delivered into the target Session. */
 function composeBody(senderId, senderTitle, message) {
-  const label = senderTitle === "" ? senderId : `${senderId} "${senderTitle}"`;
+  const label = senderTitle === "" ? senderId : `"${senderTitle}"`;
   return [
     `[peer message from session ${label}]`,
     message,
