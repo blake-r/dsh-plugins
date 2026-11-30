@@ -291,6 +291,25 @@ test("cold titles stay unavailable; an exact id resumes the existing session", a
   assert.equal(state.queries.listSessions, 0);
 });
 
+test("a cold resume mounts the recorded preset, not the creation-time header", async () => {
+  const sender = agent("sender", "Sender");
+  const record = coldRecord("cold", "Брокер T-Invest");
+  record.header.agentPreset = "otus";
+  const { tools, state } = setup({
+    sender,
+    records: [
+      { header: { id: "sender", ...sender.session.header }, live: true, persisted: true },
+      record
+    ],
+    currentPresets: { cold: "trading" }
+  });
+
+  await tools.get("session_send").execute({ target: "cold", message: "Сводка" }, { agent: sender });
+
+  assert.deepEqual(state.presetReads, ["cold"]);
+  assert.deepEqual(state.mountedPresets, ["trading"]);
+});
+
 test("session_broadcast skips cold sessions without resuming them", async () => {
   const sender = agent("sender", "Sender");
   const livePeer = agent("live", "Live peer");

@@ -32,6 +32,12 @@
 // Scope notes:
 //   - Cold persisted Sessions are resumed only after an exact `session_send`
 //     address; substring guesses and broadcasts never wake them.
+//   - A resumed Session mounts the preset recorded in its `agentPreset`
+//     projection, falling back to the creation-time header only when no
+//     selection was recorded. The header is frozen at creation: a Session
+//     created under the default preset and switched while still blank keeps the
+//     old id there, so mounting from it swaps the whole composition (tools,
+//     prompt) on every peer resume and silently undoes the recorded choice.
 //   - Archived Sessions are excluded from discovery and refused by delivery.
 //     An archived Session can still have a live, idle Agent: the archive set
 //     hides it from every grouping surface and the host `agent/pre-step` gate
@@ -412,7 +418,11 @@ async function resumePeer(ctx, row, resumes) {
         presets = undefined;
       }
       const setup = async (agentCtx, resumedAgent) => {
-        const presetId = resumedAgent?.session?.header?.agentPreset;
+        const session = resumedAgent?.session;
+        const recorded = presets && typeof presets.presetForSession === "function"
+          ? presets.presetForSession(session)
+          : null;
+        const presetId = recorded ?? session?.header?.agentPreset;
         if (presets && typeof presets.mount === "function" && presetId) {
           const resolved = await presets.resolve(presetId);
           await presets.mount(agentCtx, resolved.id);
