@@ -43,6 +43,13 @@ Delivery semantics mirror subagent steering:
 - target `idle` or newly resumed -> `agent.followup`, so it becomes that Session's next turn and wakes it;
 - `session_broadcast` skips cold Sessions. Use an exact ID with `session_send` to wake one.
 
+`session_send` answers with `Delivered via steer` or `Delivered via followup` and
+the fields `{ text, ok, mode }`. Every refusal is a tool error carrying a stable
+code (`PEER_TARGET_NOT_FOUND`, `PEER_TARGET_ARCHIVED`, `PEER_TARGET_AMBIGUOUS`,
+`PEER_TARGET_RESUME_FAILED`, `PEER_RATE_LIMITED`, `PEER_MESSAGE_TOO_LARGE`,
+`PEER_ARCHIVE_STATUS_UNAVAILABLE`), so a returned result always means the
+message reached the target.
+
 The delivered message carries the durable source
 `{ kind: 'agent-message', form: 'relay', senderSessionId }` — the same
 attribution the subagent runtime uses for agent-to-agent content — so the

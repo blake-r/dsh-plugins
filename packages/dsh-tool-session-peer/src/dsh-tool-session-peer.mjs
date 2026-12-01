@@ -109,12 +109,10 @@ const SEND_OUTPUT = {
     additionalProperties: false,
     properties: {
       text: { type: "string" },
-      delivered: { type: "boolean" },
-      targetSessionId: { type: "string" },
-      targetTitle: { type: "string" },
+      ok: { type: "boolean" },
       mode: { type: "string" }
     },
-    required: ["text", "delivered", "mode"]
+    required: ["text", "ok", "mode"]
   },
   render: (_args, value) => [{ type: "text", text: value.text }]
 };
@@ -486,19 +484,11 @@ async function sendToPeer(ctx, resumes, createUserMessage, senderId, senderTitle
 async function deliverPeer(ctx, limiter, resumes, createUserMessage, exec, args) {
   const sender = requireAgent(exec, "session_send");
   const senderId = String(sender.id);
-  const { message, bytes } = requireMessage(args);
+  const { message } = requireMessage(args);
   limiter.admit(senderId);
   const target = await resolveTarget(ctx, sender, args.target);
   const sent = await sendToPeer(ctx, resumes, createUserMessage, senderId, titleOf(ctx, sender.session), target, message);
-  return {
-    text:
-      `Delivered to ${sent.id}${sent.title === "" ? "" : ` "${sent.title}"`} ` +
-      `via ${sent.mode} (${bytes} bytes). The target can answer with session_send target="${senderId}".`,
-    delivered: true,
-    targetSessionId: sent.id,
-    ...(sent.title === "" ? {} : { targetTitle: sent.title }),
-    mode: sent.mode
-  };
+  return { text: `Delivered via ${sent.mode}`, ok: true, mode: sent.mode };
 }
 
 /** Broadcast to live peers only; cold persisted peers require exact addressing. */

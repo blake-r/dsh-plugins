@@ -150,12 +150,28 @@ test("session_send addresses a live peer by id without listing or reading other 
     { agent: sender }
   );
 
-  assert.equal(result.delivered, true);
-  assert.equal(result.targetSessionId, "recipient");
+  assert.equal(result.ok, true);
+  assert.equal(result.mode, "followup");
+  assert.equal(result.text, "Delivered via followup");
   assert.equal(recipient.calls.length, 1);
   assert.deepEqual(state.queries.observeSession, []);
   assert.deepEqual(state.queries.listEvents, []);
   assert.equal(state.queries.listSessions, 0);
+});
+
+test("session_send reports steer when the target is running", async () => {
+  const sender = agent("sender", "Sender");
+  const recipient = agent("recipient", "Брокер T-Invest", "/workspace", "running");
+  const { tools } = setup({ sender, peers: [recipient] });
+
+  const result = await tools.get("session_send").execute(
+    { target: "recipient", message: "Сводка" },
+    { agent: sender }
+  );
+
+  assert.equal(result.text, "Delivered via steer");
+  assert.equal(result.mode, "steer");
+  assert.equal(recipient.calls[0][0], "steer");
 });
 
 test("a delivered peer message names the sender once and addresses it once", async () => {
@@ -181,7 +197,7 @@ test("session_send resolves an exact live title without reading session files", 
     { agent: sender }
   );
 
-  assert.equal(result.targetSessionId, "recipient");
+  assert.equal(result.text, "Delivered via followup");
   assert.equal(recipient.calls.length, 1);
   assert.deepEqual(state.queries.observeSession, []);
   assert.deepEqual(state.queries.listEvents, []);
@@ -294,8 +310,7 @@ test("cold titles stay unavailable; an exact id resumes the existing session", a
     { agent: sender }
   );
 
-  assert.equal(result.targetSessionId, "cold");
-  assert.equal(result.targetTitle, "Биржевой аналитик");
+  assert.equal(result.text, "Delivered via followup");
   assert.equal(state.resumed.length, 1);
   assert.equal(state.resumed[0].resumeSessionId, "cold");
   assert.deepEqual(state.mountedPresets, ["kilo"]);
