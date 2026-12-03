@@ -41,13 +41,21 @@ Three behaviors:
    one-liner checkpoint.
 
    Chunk accounting and folding are separate concerns. ACCOUNTING measures how
-   much dialogue has been lived through, so it prices the WHOLE surface from its
-   first node, slices it into `chunkTokens` chunks from the start, and puts the
-   lock line where the last `lockedChunks` chunks begin. It folds nothing and
-   never re-folds a full fold; it only decides whether a pass may run and where
-   it stops. Anchoring it to a dialogue position rather than to a whole-chunk
-   token budget keeps the lock exact — a budget rounds up and silently eats up to
-   one extra chunk of live tail.
+   much dialogue has been lived through, so it weighs the WHOLE surface from its
+   first node and slices it into `chunkTokens` chunks from the start. A node
+   weighs its rendered price, except a plugin checkpoint, which weighs the
+   original mass of what it folded (`meta.tokens`) — a fold therefore swaps
+   content for a checkpoint of equal weight and leaves the grid where it was. The
+   grid is quantized: with `complete = floor(total / chunkTokens)` whole chunks
+   lived through, `foldableChunks = complete - lockedChunks` chunks may be folded
+   and the lock line is their end, `lockStart = foldableChunks * chunkTokens`. The
+   lock line therefore moves in steps of exactly one chunk and never lands inside
+   one. The locked window is everything from the lock line to the tail:
+   `lockedChunks` whole chunks plus the partial chunk above them — exactly one
+   chunk when that remainder is zero. A pass folds only nodes that END before the
+   lock line, so every fold frees at least one whole chunk and the locked window
+   never drops below `chunkTokens`. Accounting folds nothing and never re-folds a
+   full fold; it only decides whether a pass may run and where it stops.
 
    FOLDING only touches absorbable content that starts before the lock line: the
    span begins at the nearest FULL fold (phase `turn` / `session`). A reasoning
@@ -120,9 +128,11 @@ patch:
   chunk-object when slicing the dialogue surface for chunk accounting, and the
   minimum amount of absorbable content a pressure pass must find before the lock
   line to be worth running.
-- `lockedChunks` (positive integer, default `2`, kept at 2 by the guard):
-  the number of chunk-objects at the live tail of the dialogue that are NEVER
-  folded mid-turn (the model's live window, 16385..32768 tokens by default).
+- `lockedChunks` (positive integer, default `1`): the number of WHOLE
+  chunk-objects at the live tail of the dialogue that are NEVER folded mid-turn.
+  The locked window also carries the partial chunk above them, so it spans
+  `lockedChunks * chunkTokens` .. `(lockedChunks + 1) * chunkTokens - 1` tokens
+  (16384..32767 by default).
 - `thresholdRatio` (positive finite number, default `0.8`): same knob name and
   default as `dsh-compaction-basic` — the micro threshold is
   `floor(min(W*thresholdRatio, W − maxTokens − headroomTokens)) − chunkTokens`,

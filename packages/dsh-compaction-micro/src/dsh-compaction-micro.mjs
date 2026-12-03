@@ -81,14 +81,22 @@
 // Chunk accounting vs folding — two separate concerns:
 //
 //   ACCOUNTING measures how much dialogue has been lived through, so it runs over
-//   the WHOLE surface from its first node: every surface node is priced with the
-//   vendored heuristic and sliced into `chunkTokens` chunks from the start; the
-//   last `lockedChunks` chunks (`1 < locked <= 2` by default) form the locked
-//   window and their start offset is the LOCK LINE. Accounting folds nothing and
-//   never re-folds a full fold; it only answers "may this pass run" and "where
-//   does it stop". Anchoring it to a dialogue position instead of to a token
-//   budget keeps the lock exact: a budget of whole chunks rounds UP and silently
-//   eats up to one extra chunk of live tail.
+//   the WHOLE surface from its first node: every surface node is weighed and
+//   sliced into `chunkTokens` chunks from the start. A node weighs its rendered
+//   price, except a plugin checkpoint, which weighs the ORIGINAL mass of what it
+//   folded (`meta.tokens`) — so a fold swaps content for a checkpoint of equal
+//   weight and the grid does not move. The chunk grid is quantized: with
+//   `complete = floor(total / chunkTokens)` whole chunks lived through, the LOCK
+//   LINE sits on a grid boundary, `lockStart = (complete - lockedChunks) *
+//   chunkTokens`, so it moves in steps of exactly one chunk and never lands
+//   inside one. The locked window is everything from `lockStart` to the tail:
+//   `lockedChunks` whole chunks plus the partial chunk above them
+//   (`lockedChunks = 1` by default, i.e. one full chunk plus the remainder,
+//   exactly one chunk when the remainder is zero). A pass folds only nodes that
+//   END before the lock line, so every fold frees at least one whole chunk and
+//   the locked window never drops below `chunkTokens`. Accounting folds nothing
+//   and never re-folds a full fold; it only answers "may this pass run" and
+//   "where does it stop".
 //
 //   FOLDING only touches ABSORBABLE content that starts before the lock line:
 //   foldable nodes (`assistant/message`, `tool/result`) plus this plugin's own
@@ -753,7 +761,7 @@ function apply(ctx, config = {}) {
     // turn/end handler skips compaction on such ends.
     compactOnAbnormal: config.compactOnAbnormal === true,
     chunkTokens: requirePositiveInt(config.chunkTokens, 16384, "chunkTokens"),
-    lockedChunks: requirePositiveInt(config.lockedChunks, 2, "lockedChunks"),
+    lockedChunks: requirePositiveInt(config.lockedChunks, 1, "lockedChunks"),
     thresholdRatio: requireRatio(config.thresholdRatio, 0.8, "thresholdRatio"),
     headroomTokens: requireNonNegativeInt(config.headroomTokens, 65536, "headroomTokens")
   };
@@ -1098,15 +1106,18 @@ function apply(ctx, config = {}) {
   /**
    * Move a token-driven fold end onto the engine's nearest pairing-balanced
    * cut (3.10). Forward first (keep the fold as large as intended: the extra
-   * nodes are the tail of a step whose head is already inside the range, and
-   * they stay bounded by one extra locked chunk), backward second (fold less),
-   * nothing when neither is acceptable — never a boundary that splits a pair.
+   * nodes are the tail of a step whose head is already inside the range),
+   * backward second (fold less), nothing when neither is acceptable — never a
+   * boundary that splits a pair. Both directions respect `forwardCap`: the fold
+   * may not reach further into the locked window than its partial chunk, so at
+   * least one whole chunk always stays unfolded.
    * @param session - the session.
-   * @param stream - the foldable run in surface order (`{ seq, price }`).
+   * @param stream - the foldable run in surface order (`{ seq, price, weight }`).
    * @param endIdx - the token-driven end index into `stream`.
+   * @param forwardCap - max dialogue mass the fold end may move past `endIdx`.
    * @returns `{ endIdx, moved, extraTokens }`, or null when no safe end exists.
    */
-  const snapEndToBalancedCut = (session, stream, endIdx) => {
+  const snapEndToBalancedCut = (session, stream, endIdx, forwardCap) => {
     const helpers = pairing();
     if (helpers === null) {
       oracleMissing();
@@ -1122,23 +1133,19 @@ function apply(ctx, config = {}) {
 
     let extraTokens = 0;
     for (let index = endIdx + 1; index < stream.length; index++) {
-      extraTokens += stream[index].price || 0;
+      extraTokens += stream[index].weight ?? stream[index].price ?? 0;
+      if (extraTokens > forwardCap) break;
       if (after(index) === true) {
-        const cap = chunkTokens * (lockedChunks + 1);
-        if (extraTokens > cap) {
-          log("warn", `mid-turn: pairing-safe fold end lies ${extraTokens} tokens ahead (cap ${cap}); fold skipped this pass`);
-          return null;
-        }
         return { endIdx: index, moved: true, extraTokens, from: stream[endIdx].seq, to: stream[index].seq };
       }
     }
     for (let index = endIdx - 1; index >= 0; index--) {
       if (after(index) !== true) continue;
-      const keptTokens = stream.slice(0, index + 1).reduce((acc, node) => acc + (node.price || 0), 0);
+      const keptTokens = stream.slice(0, index + 1).reduce((acc, node) => acc + (node.weight ?? node.price ?? 0), 0);
       if (keptTokens < chunkTokens) return null;
       return { endIdx: index, moved: true, extraTokens: 0, from: stream[endIdx].seq, to: stream[index].seq, shrunk: true };
     }
-    log("warn", `mid-turn: no pairing-balanced fold end at or before seq ${stream[endIdx].seq}; fold skipped this pass`);
+    log("warn", `mid-turn: no pairing-balanced fold end at or before seq ${stream[endIdx].seq} within ${forwardCap} tokens ahead; fold skipped this pass`);
     return null;
   };
 
@@ -1320,34 +1327,60 @@ function apply(ctx, config = {}) {
   };
 
   /**
+   * Accounting weight of one surface node: the dialogue mass it stands for. A
+   * plugin checkpoint weighs the ORIGINAL mass of everything it folded
+   * (`meta.tokens`), so replacing content with a checkpoint leaves the running
+   * sum unchanged and the chunk grid stays where it was. Every other node weighs
+   * its rendered price. Summing these yields a monotone "dialogue lived through"
+   * counter that only grows as new content arrives.
+   */
+  const accountingWeight = (session, seq) => {
+    const node = projectNode(session, seq);
+    if (node === null) return 0;
+    const meta = checkpointMetaOf(node.event);
+    if (meta !== null && Number.isSafeInteger(meta.tokens) && meta.tokens > 0) return meta.tokens;
+    return node.price || 0;
+  };
+
+  /**
    * Chunk accounting runs over the WHOLE dialogue surface from its first node:
-   * every surface node is priced and sliced into `chunkTokens` chunks from the
-   * start; the last `lockedChunks` chunks are the locked window. This is pure
-   * arithmetic — it folds nothing and never re-folds a full fold. Folding itself
-   * only touches absorbable content that STARTS before the lock line; full folds
-   * and user messages inside that region stay untouched.
+   * every surface node is weighed and sliced into `chunkTokens` chunks from the
+   * start. The grid is quantized, so the lock line always sits on a chunk
+   * boundary: `complete = floor(total / chunkTokens)` whole chunks have been
+   * lived through, `foldableChunks = complete - lockedChunks` of them may be
+   * folded, and the lock line is their end, `lockStart = foldableChunks *
+   * chunkTokens`. The locked window is `lockedChunks` whole chunks plus the
+   * partial chunk above them. This is pure arithmetic — it folds nothing and
+   * never re-folds a full fold. Folding itself only touches absorbable content
+   * that ENDS before the lock line, so a pass frees at least one whole chunk and
+   * the locked window never drops below `chunkTokens`; full folds and user
+   * messages inside that region stay untouched.
    * @returns `{ ranges, totalTokens, foldableChunks }`, or null when nothing
    *   absorbable lies outside the locked window.
    */
   const selectFoldRanges = (session, segments) => {
     const nodes = Array.from(session.surface.nodes);
     const startOf = new Map();
+    const weightOf = new Map();
     let totalTokens = 0;
     for (const seq of nodes) {
+      const weight = accountingWeight(session, seq);
       startOf.set(seq, totalTokens);
-      const node = projectNode(session, seq);
-      if (node !== null) totalTokens += node.price || 0;
+      weightOf.set(seq, weight);
+      totalTokens += weight;
     }
-    const foldableChunks = Math.ceil(totalTokens / chunkTokens) - lockedChunks;
+    const foldableChunks = Math.floor(totalTokens / chunkTokens) - lockedChunks;
     if (foldableChunks <= 0) return null;
-    const lockStart = totalTokens - lockedChunks * chunkTokens;
+    const lockStart = foldableChunks * chunkTokens;
+    const lockedWindow = totalTokens - lockStart;
 
     const ranges = [];
     for (const segment of segments) {
-      const full = segment.run.map((node, idx) => ({ idx, seq: node.seq, event: node.event, message: node.message, price: node.price }));
+      const full = segment.run.map((node, idx) => ({ idx, seq: node.seq, event: node.event, message: node.message, price: node.price, weight: weightOf.get(node.seq) ?? node.price ?? 0 }));
       let cutEnd = -1;
       for (let idx = 0; idx < full.length; idx++) {
-        if ((startOf.get(full[idx].seq) ?? totalTokens) >= lockStart) break;
+        const start = startOf.get(full[idx].seq) ?? totalTokens;
+        if (start >= lockStart || start + full[idx].weight > lockStart) break;
         cutEnd = idx;
       }
       if (cutEnd < 0) continue;
@@ -1360,7 +1393,7 @@ function apply(ctx, config = {}) {
       const resultIndexByCall = resultIndexByCallId(full);
       while (endIdx >= 0 && hasDanglingCall(full[endIdx].message, endIdx, resultIndexByCall)) endIdx--;
       if (endIdx < 0) continue;
-      const snap = snapEndToBalancedCut(session, full, endIdx);
+      const snap = snapEndToBalancedCut(session, full, endIdx, Math.max(0, lockedWindow - chunkTokens));
       if (snap === null || snap.endIdx < 0) continue;
       if (snap.moved) {
         log("info", `mid-turn: pairing snap moved the fold end from seq ${snap.from} to seq ${snap.to} (+${snap.extraTokens} tokens${snap.shrunk ? ", shrunk" : ""}) so no tool call/result pair is split`);
@@ -1371,9 +1404,9 @@ function apply(ctx, config = {}) {
     }
     if (ranges.length === 0) return null;
     let foldableTokens = 0;
-    for (const range of ranges) for (const node of range) foldableTokens += node.price || 0;
+    for (const range of ranges) for (const node of range) foldableTokens += node.weight;
     if (foldableTokens < chunkTokens) {
-      log("info", `mid-turn: only ${foldableTokens} tokens lie before the lock line (min ${chunkTokens}); fold skipped this pass`);
+      log("info", `mid-turn: only ${foldableTokens} tokens of dialogue lie before the lock line (min ${chunkTokens}); fold skipped this pass`);
       return null;
     }
     return { ranges, totalTokens, foldableChunks };
@@ -1648,7 +1681,7 @@ function apply(ctx, config = {}) {
       const selection = selectFoldRanges(session, segments);
       if (selection === null) {
         const absorbable = segments.reduce((sum, segment) => sum + segment.tokens, 0);
-        log("info", `mid-turn: skip-guard holds — absorbable ${absorbable} tokens sit inside the locked window (${lockedChunks * chunkTokens}); total ${totalTokens} >= ${microThreshold}`);
+        log("info", `mid-turn: skip-guard holds — absorbable ${absorbable} tokens sit inside the locked window (>= ${lockedChunks * chunkTokens}); total ${totalTokens} >= ${microThreshold}`);
         return;
       }
 
@@ -1915,7 +1948,11 @@ function apply(ctx, config = {}) {
             phase: "session",
             turn: Number.isSafeInteger(turnOfSpan) ? turnOfSpan : 0,
             span: [start, end],
-            tokens: shadowed.reduce((acc, n) => acc + (n.price || 0), 0),
+            tokens: shadowed.reduce((acc, n) => {
+              const inner = checkpointMetaOf(n.event);
+              if (inner !== null && Number.isSafeInteger(inner.tokens) && inner.tokens > 0) return acc + inner.tokens;
+              return acc + (n.price || 0);
+            }, 0),
             tools: stats.tools
           };
           const replacementSeq = commitReplacement(session, shadowed, blocks, meta, `micro (turn/end, session seqs ${start}-${end})`);
