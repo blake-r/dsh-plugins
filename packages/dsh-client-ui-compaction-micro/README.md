@@ -1,11 +1,17 @@
 # dsh-client-ui-compaction-micro
 
 DSH Web UI plugin: renders a transcript marker at every `dsh-compaction-micro`
-compaction point — *"Micro-compaction — N history items (~M tokens)"*, styled as
-a system row (faded, 13px) with a `IconSkillOutline16` leading icon (scaled to
-14px, from `@deepseek-ai/dsh-client-ui-primitives`). The seq range is not shown; consecutive micro
-compactions are collapsed into one marker that sums items and tokens across the
-run.
+compaction point — *"Micro-compaction — N history items (~M tokens freed)"*,
+styled as a system row (faded, 13px) with a `IconSkillOutline16` leading icon
+(scaled to 14px, from `@deepseek-ai/dsh-client-ui-primitives`). The seq range is
+not shown; consecutive micro compactions are collapsed into one marker that sums
+items and freed tokens across the run.
+
+The token figure is NET: the summary's `shadowedTokenCount` is the GROSS price of
+the shadowed nodes, and the marker subtracts the price of the replacement message
+that carries the folded content. A gross figure reads as savings and is not one —
+a fold that re-wraps its own checkpoint frees nothing while reporting its full
+price.
 
 ## What it does
 

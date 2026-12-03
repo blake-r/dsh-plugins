@@ -92,17 +92,21 @@
 //
 //   FOLDING only touches ABSORBABLE content that starts before the lock line:
 //   foldable nodes (`assistant/message`, `tool/result`) plus this plugin's own
-//   mid-turn / reasoning checkpoints, all of them after the nearest FULL fold
-//   (phase "turn" or "session"). Full folds, real user messages and injected
-//   frames inside that region are never shadowed. Earlier micro passes are thus
-//   re-foldable under pressure: an intermediateFold checkpoint is recompiled from
-//   its ORIGINAL frames with full-fold semantics, a mid-turn checkpoint carries
-//   over verbatim. The span is split into contiguous runs at every real user
-//   message and every injected frame (one `replace` op can only shadow one
-//   contiguous seq range), and every qualifying run is committed in the same
-//   pre-step, newest first. A run straddling the lock line is cut on a complete
-//   call → result pair (a dangling call at the boundary is backed off one node and
-//   waits for its result).
+//   REASONING (intermediateFold) checkpoints, all of them after the nearest FULL
+//   fold (phase "turn" or "session"). Full folds, real user messages and injected
+//   frames inside that region are never shadowed. An intermediateFold checkpoint
+//   is re-foldable under pressure because it is recompiled from its ORIGINAL
+//   frames with full-fold semantics. A mid-turn checkpoint is NOT absorbable: its
+//   content is already folded to pointers, so re-folding it reproduces the same
+//   text and frees nothing (the 2026-12 no-op churn: 23 607 of 24 174 mid-turn
+//   folds were byte-identical re-wraps). A mid-turn checkpoint therefore acts as
+//   a segment barrier, and each pass folds only the fresh content that
+//   accumulated after it. The span is split into contiguous runs at every real
+//   user message, every injected frame and every mid-turn checkpoint (one
+//   `replace` op can only shadow one contiguous seq range), and every qualifying
+//   run is committed in the same pre-step, newest first. A run straddling the lock
+//   line is cut on a complete call → result pair (a dangling call at the boundary
+//   is backed off one node and waits for its result).
 //
 // Checkpoint lifecycle (3.8): every replacement is a `micro-checkpoint` — its
 // message carries `source.micro` metadata (phase, turn, seq span, tokens,
@@ -1178,6 +1182,15 @@ function apply(ctx, config = {}) {
       source
     });
 
+    // No-op floor: a fold that frees nothing and shadows nothing but this
+    // plugin's own checkpoints would append four events and a transcript marker
+    // while leaving the surface byte-identical. Refuse it — the content stays
+    // live and the next pass folds only what actually accumulated. A fold that
+    // shadows any real node (frame deletion, turn/end consolidation) still
+    // commits: it changes what the model sees even when the merge saves nothing.
+    const netSaved = shadowedTokenCount - estimateMessage(replacementMessage);
+    if (netSaved <= 0 && !shadowed.some((n) => !isPluginNode(n.event))) return null;
+
     const compactionId = newMessageId();
     const lifecycle = { compactionId, turn: openTurnOf(session) };
     const startEvent = session.append("compaction/start", lifecycle);
@@ -1195,7 +1208,6 @@ function apply(ctx, config = {}) {
     });
     session.append("compaction/end", lifecycle);
 
-    const netSaved = shadowedTokenCount - estimateMessage(replacementMessage);
     // The reasoning actually cut from the span (the whole point of the fold when
     // includeReasoning is off). The log is ours — show it plainly regardless of
     // the meter's gross/net contract, so the real savings are visible at a glance.
@@ -1259,12 +1271,19 @@ function apply(ctx, config = {}) {
     return -1;
   };
 
-  /** True for a checkpoint the pressure fold may absorb into a new one. */
+  /**
+   * True for a checkpoint the pressure fold may absorb into a new one. Only the
+   * reasoning (intermediateFold) checkpoint qualifies: it is recompiled from its
+   * original frames, so absorbing it still frees tokens. A mid-turn checkpoint is
+   * already folded to pointers — absorbing it reproduces its own text verbatim
+   * and frees nothing, so it stays a barrier and the pass folds only the fresh
+   * content behind it.
+   */
   const isAbsorbableCheckpoint = (event) => {
     if (!isPluginNode(event)) return false;
     const meta = checkpointMetaOf(event);
     if (meta === null) return false;
-    return meta.phase === "mid-turn" || meta.phase === "reasoning";
+    return meta.phase === "reasoning";
   };
 
   /**

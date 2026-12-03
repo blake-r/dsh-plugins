@@ -23,7 +23,7 @@ const NS = "compaction-micro";
 
 const en = {
 	"compaction.title": "Micro-compaction",
-	"compaction.completed": "{items} history items (~{tokens} tokens)",
+	"compaction.completed": "{items} history items (~{tokens} tokens freed)",
 	"compaction.unavailable": "Compaction summary unavailable"
 };
 
@@ -32,6 +32,29 @@ const ru = {
 	"compaction.completed": "сжато {items} элементов (~{tokens} токенов)",
 	"compaction.unavailable": "Сводка сжатия недоступна"
 };
+
+// ── replacement price ───────────────────────────────────────────────────────
+// The marker reports tokens FREED, so it needs the price of each replacement
+// message. This mirrors the plugin's vendored heuristic (estimateContent /
+// estimateMessage in dsh-compaction-micro): 4 chars per token, 4 tokens of
+// per-block overhead, 4 per message.
+const CHARS_PER_TOKEN = 4;
+const BLOCK_OVERHEAD = 4;
+
+const estimateContent = (content) => {
+	let tokens = 0;
+	for (const block of content ?? []) {
+		if (block === null || block === undefined) continue;
+		if (block.type === "text") {
+			tokens += Math.ceil((block.text ?? "").length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD;
+			continue;
+		}
+		tokens += BLOCK_OVERHEAD + Math.ceil(JSON.stringify(block).length / CHARS_PER_TOKEN);
+	}
+	return tokens;
+};
+
+const estimateMessage = (message) => estimateContent(message.content) + BLOCK_OVERHEAD;
 
 // ── consecutive-run merge state ─────────────────────────────────────────────
 // The match function is shared across sessions (one ConversationEventRegistry)
@@ -45,19 +68,20 @@ let lastMicroKind = "other"; // "summary" | "replacement" | "other"
 let currentRunId = null;
 
 /**
- * Match one micro-compaction summary event and group consecutive ones into a
- * single run. Only `compaction/summary` events carrying the micro shadow-price
- * fields are claimed — the standard provider always emits its summary content
- * (`summary`/`provider`/`model`), so those belong to the built-in marker and
- * are never claimed here. A summary continues the current run (role "update",
- * same id) when the previous micro-relevant event was another summary, the
- * plugin's own replacement message, or one of the plugin's lifecycle markers
- * (`compaction/start` / `compaction/end`, which bracket every micro summary
- * and are treated as transparent); anything else (real content, injected
- * frames, a different session) starts a new run (role "start", id
- * "micro-<seq>").
+ * Match one micro-compaction event and group consecutive ones into a single run.
+ * A `compaction/summary` carrying the micro shadow-price fields is claimed — the
+ * standard provider always emits its summary content (`summary`/`provider`/
+ * `model`), so those belong to the built-in marker and are never claimed here.
+ * The plugin's own replacement message is claimed too, so the marker can price
+ * what the fold kept and report freed tokens instead of gross. A summary
+ * continues the current run (role "update", same id) when the previous
+ * micro-relevant event was another summary, a replacement message, or one of the
+ * plugin's lifecycle markers (`compaction/start` / `compaction/end`, which
+ * bracket every micro summary and are treated as transparent); anything else
+ * (real content, injected frames, a different session) starts a new run (role
+ * "start", id "micro-<seq>").
  * @param event - a session event.
- * @returns a match record, or null when the event is not a micro summary.
+ * @returns a match record, or null when the event is not claimed by this marker.
  */
 const microSummaryMatch = (event) => {
 	if (Number.isSafeInteger(event.seq)) {
@@ -72,10 +96,16 @@ const microSummaryMatch = (event) => {
 		// projectMessage: `case "user/message": return event.data`), so the
 		// plugin source sits at data.source, not data.message.source.
 		const source = event.data && event.data.source;
-		lastMicroKind = source !== null && source !== undefined && source.kind === "plugin:dsh-compaction-micro"
-			? "replacement"
-			: "other";
-		return null;
+		if (source === null || source === undefined || source.kind !== "plugin:dsh-compaction-micro") {
+			lastMicroKind = "other";
+			return null;
+		}
+		lastMicroKind = "replacement";
+		// The replacement joins the run so the marker can subtract its price from
+		// the gross shadowed price and show what the fold actually freed. A
+		// replacement with no open run (its summary lies before the visible window)
+		// is skipped.
+		return currentRunId === null ? null : { id: currentRunId, role: "update" };
 	}
 	if (event.type === "compaction/start" || event.type === "compaction/end") {
 		// The micro plugin brackets every compaction with a v4 lifecycle
@@ -116,16 +146,19 @@ const microSummaryMatch = (event) => {
 
 /**
  * Build the chat-view node for one micro compaction marker (one run of
- * consecutive summaries). Items and tokens are summed across every summary in
- * the run; the seq range is deliberately not shown.
- * @param context - the assembled business Context (its matches are the run's summaries).
+ * consecutive summaries and their replacements). Items are summed across every
+ * summary in the run; tokens are the NET figure — the gross shadowed price minus
+ * the price of the replacements that carry the folded content. The seq range is
+ * deliberately not shown.
+ * @param context - the assembled business Context (its matches are the run's summaries and replacements).
  * @returns a chat-target node, or null when there is no summary to render.
  */
 const microCompactionNode = (context) => {
 	const summaries = context.matches.filter((match) => match.event.type === "compaction/summary");
 	if (summaries.length === 0) return null;
+	const replacements = context.matches.filter((match) => match.event.type === "user/message");
 	let shadowedItemCount = 0;
-	let shadowedTokenCount = 0;
+	let freedTokenCount = 0;
 	let valid = true;
 	for (const match of summaries) {
 		const data = match.event.data;
@@ -135,14 +168,19 @@ const microCompactionNode = (context) => {
 			valid = false;
 		}
 		if (Number.isSafeInteger(data.shadowedTokenCount) && data.shadowedTokenCount >= 0) {
-			shadowedTokenCount += data.shadowedTokenCount;
+			freedTokenCount += data.shadowedTokenCount;
 		} else {
 			valid = false;
 		}
 	}
+	for (const match of replacements) {
+		const message = match.event.data;
+		if (message !== null && typeof message === "object") freedTokenCount -= estimateMessage(message);
+	}
+	if (freedTokenCount < 0) freedTokenCount = 0;
 	if (!valid) {
 		shadowedItemCount = null;
-		shadowedTokenCount = null;
+		freedTokenCount = null;
 	}
 	const first = summaries[0];
 	return {
@@ -157,7 +195,7 @@ const microCompactionNode = (context) => {
 			seq: first.event.seq,
 			time: first.event.time,
 			shadowedItemCount,
-			shadowedTokenCount
+			freedTokenCount
 		}
 	};
 };
@@ -179,8 +217,8 @@ const microCompactionDefinition = {
  */
 const MarkerView = ({ node, t }) => {
 	const data = node.data;
-	const summary = data.shadowedItemCount !== null && data.shadowedTokenCount !== null
-		? t("compaction.completed", { items: data.shadowedItemCount, tokens: data.shadowedTokenCount })
+	const summary = data.shadowedItemCount !== null && data.freedTokenCount !== null
+		? t("compaction.completed", { items: data.shadowedItemCount, tokens: data.freedTokenCount })
 		: t("compaction.unavailable");
 	return react.createElement("div", { className: "cmc-row" },
 		react.createElement("span", { className: "cmc-leading", "aria-hidden": true },

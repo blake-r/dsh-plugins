@@ -50,15 +50,23 @@ Three behaviors:
    one extra chunk of live tail.
 
    FOLDING only touches absorbable content that starts before the lock line: the
-   span begins at the nearest FULL fold (phase `turn` / `session`), so this
-   plugin's own mid-turn and reasoning checkpoints are re-foldable under pressure
-   — an intermediateFold checkpoint is recompiled from its original frames with
-   full-fold semantics, a mid-turn checkpoint carries over verbatim. Full folds,
-   real user messages and injected frames stay live: the span is split into
-   contiguous runs at each of them and every qualifying run is folded in the same
-   pre-step, newest first. A pass is skipped when less than one chunk of
-   absorbable content lies before the lock line. Basic then measures the post-fold
-   surface on the same step and never fires.
+   span begins at the nearest FULL fold (phase `turn` / `session`). A reasoning
+   (intermediateFold) checkpoint is absorbable — it is recompiled from its
+   original frames with full-fold semantics, so absorbing it still frees tokens.
+   A mid-turn checkpoint is NOT absorbable: its content is already folded to
+   pointers, so re-folding it reproduces the same text and frees nothing. It acts
+   as a segment barrier, and a pass folds only the fresh content that accumulated
+   behind it. Full folds, real user messages, injected frames and mid-turn
+   checkpoints stay live: the span is split into contiguous runs at each of them
+   and every qualifying run is folded in the same pre-step, newest first. A pass
+   is skipped when less than one chunk of absorbable content lies before the lock
+   line. Basic then measures the post-fold surface on the same step and never
+   fires.
+
+   A fold that would free nothing and shadow only this plugin's own checkpoints
+   is refused at the commit funnel (`commitReplacement`), so a pass can never
+   append lifecycle events and a transcript marker for a byte-identical
+   re-wrap.
 
 3. **Per-turn consolidation (3.8)** — every replacement is a micro-checkpoint
    carrying `source.micro` metadata. At the next normal `turn/end` the turn's
