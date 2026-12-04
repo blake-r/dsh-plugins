@@ -1481,8 +1481,8 @@ function apply(ctx, config = {}) {
   /**
    * The intermediate fold (instant reasoning removal): at `agent/pre-step`,
    * BEFORE the pressure fold, climb from the END of the surface and fold
-   * EVERYTHING up to the last reasoning-with-a-text-answer (the anchor). The
-   * anchor and everything at or after it stay fully live — its reasoning is the
+   * EVERYTHING up to the last assistant text answer (the anchor). The anchor
+   * and everything at or after it stay fully live — its reasoning is the
    * "latest" the model continues from, so it must stay on the surface. Every
    * step OLDER than the anchor is folded into ONE user message that removes
    * ONLY the reasoning blocks (visible text / tool-call arguments / result text
@@ -1490,10 +1490,17 @@ function apply(ctx, config = {}) {
    * and reasoning-only blocks. The span is pairing-balanced (whole call/result
    * pairs), so the engine guard accepts it.
    *
+   * The anchor needs TEXT ONLY: reasoning next to it is optional. An assistant
+   * text answer marks a settled state — the model restates what it has proven
+   * and moves on — so everything reasoned before it is spent. Requiring
+   * reasoning in the same message stalled tool-heavy turns for dozens of steps:
+   * a step that answers with prose but no reasoning left `anchorIdx === -1` and
+   * no fold ran at all until a later message carried both.
+   *
    * Guards (leave the surface live when any fails):
    *  - `intermediateFold` config is on and `includeReasoning` is off (reasoning
    *    must not be cut when the user asked to keep it);
-   *  - there is at least one assistant step with a text answer + reasoning (the
+   *  - there is at least one assistant step with a non-empty text answer (the
    *    anchor) and at least one foldable step older than it.
    * The checkpoint advances the fold boundary (phase `"reasoning"`) and is
    * recompiled from its ORIGINAL frames at the turn/end full fold.
@@ -1515,9 +1522,10 @@ function apply(ctx, config = {}) {
       const boundaryIdx = boundaryIndex(nodes, session);
 
       // Anchor: the LAST assistant step (after the boundary) that carries a
-      // text answer together with reasoning. It and everything newer stay live;
-      // everything older is folded. Climbing from the end guarantees the anchor
-      // is the newest reasoning the model still needs to move forward from.
+      // non-empty text answer. Reasoning next to it is optional — a text answer
+      // alone settles the state the model moves forward from, so every older
+      // step's reasoning is spent. It and everything newer stay live; everything
+      // older is folded.
       let anchorIdx = -1;
       for (let i = nodes.length - 1; i > boundaryIdx; i--) {
         const event = session.eventAt ? session.eventAt(nodes[i]) : undefined;
@@ -1525,13 +1533,11 @@ function apply(ctx, config = {}) {
         const msg = session.deriveEventMessage(event);
         if (msg === null || msg === undefined || msg.content === undefined) continue;
         let hasText = false;
-        let hasReasoning = false;
         for (const block of msg.content) {
           if (block === null || block === undefined) continue;
-          if (block.type === "reasoning") hasReasoning = true;
           if (block.type === "text" && (block.text ?? "").trim().length > 0) hasText = true;
         }
-        if (hasText && hasReasoning) {
+        if (hasText) {
           anchorIdx = i;
           break;
         }

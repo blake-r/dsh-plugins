@@ -107,15 +107,17 @@ patch:
   reasoning ALWAYS stays live (especially with `intermediateFold` off), so the
   interrupted reply / chain of thought survives for a "Continue" prompt.
 - `intermediateFold` (boolean, default `false`): at `agent/pre-step`, climb from
-  the END of the surface and fold EVERYTHING up to the last reasoning-with-a-
-  text-answer (the anchor) into one user message that removes ONLY the reasoning
+  the END of the surface and fold EVERYTHING up to the last assistant text
+  answer (the anchor) into one user message that removes ONLY the reasoning
   blocks (visible text / tool-call arguments / result text stay fully visible).
   The anchor and everything at or after it stay fully live — its reasoning is
   the "latest" the model continues from, so it always stays on the surface.
   Every step OLDER than the anchor is folded, including text-bearing steps,
-  failed steps and reasoning-only blocks. The fold fires only when there is at
-  least one assistant step with a text answer + reasoning (the anchor) and at
-  least one foldable step older than it.
+  failed steps and reasoning-only blocks. The anchor needs TEXT ONLY: reasoning
+  in the same message is optional, because a text answer alone marks a settled
+  state. The fold fires only when there is at least one assistant step with a
+  non-empty text answer (the anchor) and at least one foldable step older than
+  it.
 - `includeReasoning` (boolean, default `false`): when `true`, assistant
   `reasoning` blocks are kept verbatim in the folded output instead of being
   dropped. Mid-turn checkpoints always drop reasoning (Q24) regardless of
