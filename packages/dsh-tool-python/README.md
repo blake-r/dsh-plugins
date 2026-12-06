@@ -19,7 +19,7 @@ dsh plugin --profile web add github:blake-r/dsh-plugins#path:packages/dsh-tool-p
 
 ## What it does
 
-The plugin manages a per-workspace venv at `<cwd>/.dsh/pyenv`. `py_run`
+The plugin manages a per-workspace venv at `<cwd>/.agents/pyenv`. `py_run`
 executes an existing `.py` file in that venv (or the system python when the
 venv does not exist yet); `py_pip` creates the venv on first use and installs
 packages into it. Python subprocesses are confined through the same DSH

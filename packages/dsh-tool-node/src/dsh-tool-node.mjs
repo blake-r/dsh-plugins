@@ -20,7 +20,7 @@
 // configure there. A preset created from scratch without the include silently
 // gets none of these tools.
 //
-// Environment isolation: packages install into <cwd>/.dsh/node-env via
+// Environment isolation: packages install into <cwd>/.agents/node-env via
 // `npm install --prefix` (no package.json, no lockfile). Runs get
 // NODE_PATH=<env>/node_modules (covers CommonJS require()) and
 // PATH=<env>/node_modules/.bin:$PATH; ESM import resolves from the script's
@@ -75,9 +75,9 @@ if (process.env.NODE !== void 0) {
 	}
 }
 
-/** Directory of the workspace node-env: <workspace>/.dsh/node-env. */
+/** Directory of the workspace node-env: <workspace>/.agents/node-env. */
 function nodeEnvDir(cwd) {
-	return join(cwd, ".dsh", "node-env");
+	return join(cwd, ".agents", "node-env");
 }
 
 /** Environment wiring for runs and installs inside the node-env. */
@@ -258,7 +258,7 @@ function apply(ctx) {
 	/** Create the workspace node-env (idempotent, no package.json). */
 	const ensureNodeEnv = async (cwd) => {
 		const env = nodeEnvDir(cwd);
-		await mkdir(join(cwd, ".dsh"), { recursive: true });
+		await mkdir(join(cwd, ".agents"), { recursive: true });
 		await mkdir(env, { recursive: true });
 		return env;
 	};
@@ -291,7 +291,7 @@ function apply(ctx) {
 
 	ctx.tools.register(defineTool({
 		name: "node_run",
-		description: "Execute an existing Node.js script file with the workspace node-env and return its stdout/stderr. The file must already exist on disk (create it with the write file tool). Non-zero exits are reported as [exit code: N]. Scripts run with NODE_PATH pointing at the node-env's node_modules, so CommonJS require() resolves packages installed by node_npm; ESM import resolves from the script's own directory, so scripts that import installed packages should live inside the node-env (e.g. <cwd>/.dsh/node-env/scripts/<name>.mjs).",
+		description: "Execute an existing Node.js script file with the workspace node-env and return its stdout/stderr. The file must already exist on disk (create it with the write file tool). Non-zero exits are reported as [exit code: N]. Scripts run with NODE_PATH pointing at the node-env's node_modules, so CommonJS require() resolves packages installed by node_npm; ESM import resolves from the script's own directory, so scripts that import installed packages should live inside the node-env (e.g. <cwd>/.agents/node-env/scripts/<name>.mjs).",
 		parameters: {
 			description: {
 				type: "string",

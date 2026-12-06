@@ -12,7 +12,7 @@
 // `justification`. When no sandbox backend is usable the call fails closed
 // (SandboxUnavailableError) — the command never runs unconfined.
 //
-// The plugin manages a per-workspace venv at <cwd>/.dsh/pyenv. When the
+// The plugin manages a per-workspace venv at <cwd>/.agents/pyenv. When the
 // workspace directory moves, the venv moves with it but its hardcoded paths
 // (console-script shebangs, activate scripts, pyvenv.cfg `command`, and the
 // __pycache__ bytecode) still point at the OLD location. repairVenv detects a
@@ -39,9 +39,9 @@ const GRACE_MS = 3000;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_SPILL_BYTES = 64 * 1024 * 1024;
 
-/** Directory of the workspace venv: <workspace>/.dsh/pyenv. */
+/** Directory of the workspace venv: <workspace>/.agents/pyenv. */
 function venvDir(cwd) {
-	return join(cwd, ".dsh", "pyenv");
+	return join(cwd, ".agents", "pyenv");
 }
 
 /** Candidate interpreter paths inside a venv (POSIX then Windows). */
@@ -292,7 +292,7 @@ function apply(ctx) {
 		const existing = await findVenvPython(cwd);
 		if (existing) return existing;
 		const venv = venvDir(cwd);
-		await mkdir(join(cwd, ".dsh"), { recursive: true });
+		await mkdir(join(cwd, ".agents"), { recursive: true });
 		const result = await runConfined([PYTHON, "-m", "venv", venv], cwd, 120000, signal, policy);
 		if (result.exitCode !== 0) {
 			throw new Error(`failed to create venv at ${venv}: ${result.stderr}`);

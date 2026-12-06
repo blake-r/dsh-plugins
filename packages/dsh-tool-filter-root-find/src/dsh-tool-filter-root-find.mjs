@@ -30,8 +30,19 @@ const PATH_TOOLS = new Set(["glob", "grep", "search"]);
  * always run WITHOUT a confirmation prompt. With exact blocklist matching the
  * allowlist is largely defensive (descendants of a blocked dir are already
  * free), but it guarantees these paths never prompt.
+ *
+ * The OS temp directory ($TMPDIR) is included because agents are directed to
+ * write scratch files there; without it every search under it would prompt.
+ * A trailing slash is stripped so an exact-match comparison still holds.
  */
-const ALLOW_PATHS = ["/tmp", "/private/tmp"];
+function tempPaths() {
+	const dirs = ["/tmp", "/private/tmp"];
+	const tmp = process.env.TMPDIR;
+	if (tmp !== undefined && tmp !== "") dirs.push(tmp.replace(/\/+$/, ""));
+	return dirs;
+}
+
+const ALLOW_PATHS = tempPaths();
 
 /**
  * Explicit blocklist: searches rooted exactly at one of these directories are
@@ -219,7 +230,7 @@ function collapseDots(p) {
 /** Expand a path token to an absolute path against `cwd`. $HOME has already
  *  been canonicalised to ~ by canonicalHome, so only ~ and / remain here.
  *  Absolute paths keep their own `..` collapsed against the drive root (not
- *  folded onto cwd), so `….dsh/..` resolves to the parent of the workspace
+ *  folded onto cwd), so `….agents/..` resolves to the parent of the workspace
  *  and is caught as a parent escape. */
 function resolveToken(t, cwd) {
 	if (t.startsWith("/")) return collapseDots(t);
@@ -269,9 +280,9 @@ function escapesWorkspace(t, cwd) {
 	// spelling is compared as a single canonical form by the rules below.
 	const canonical = canonicalHome(t);
 	const resolved = canonicalRoot(resolveToken(canonical, cwd));
-	// Allowlist wins first: searching /tmp or /private/tmp is always allowed
-	// even though "/" is blocked (and /tmp is a descendant of "/" only in
-	// the canonical sense — exact match keeps it free).
+	// Allowlist wins first: searching the temp directories (/tmp, /private/tmp,
+	// $TMPDIR) is always allowed even though "/" is blocked (and /tmp is a
+	// descendant of "/" only in the canonical sense — exact match keeps it free).
 	if (isAllowedPath(resolved)) return false;
 	// Blocklist second: /var, /var/folders, /Library alone and their exact
 	// paths gate; descendants like /var/logs are free.

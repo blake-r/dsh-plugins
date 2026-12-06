@@ -5,7 +5,7 @@ active sessions (host events), mirrors their messages into the chat and
 routes replies back by `reply_to_message`. The user never operates on
 `sessionId` and binds nothing manually.
 
-Design: `.dsh/plans/dsh-im-multiagent-architecture.md` (workspace repo).
+Design: `.agents/plans/dsh-im-multiagent-architecture.md` (workspace repo).
 
 ## Status
 
