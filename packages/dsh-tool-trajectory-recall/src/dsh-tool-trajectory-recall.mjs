@@ -34,6 +34,12 @@
 //     is appended to the session as a user message (spilled to a `plugin:spill`
 //     sibling when the index is large, per the "full inline or sibling" rule).
 //
+// A restored Session keeps only its surface bodies verbatim: every shadowed
+// body is a stub carrying `data.elided` and `data.elidedFrom` (the session whose
+// artifact holds the original). Both tools read those bodies back through
+// `sessionPersistence.readEventSeqs` before rendering, so recall and search see
+// the stored originals, including the ones a fork inherited from its parent.
+//
 // Neither call does a model round-trip and neither paraphrases: the log is
 // append-only, so the output is always the original content. No tool output is
 // ever truncated: recall returns every requested seq in full (or a paged window
@@ -83,7 +89,7 @@
 // fallback for the record.
 
 const name = "dsh-tool-trajectory-recall";
-const inject = ["tools", "systemPrompt", "commands"];
+const inject = ["tools", "systemPrompt", "commands", "sessionPersistence"];
 
 // ── minimal HarnessError (vendored shape from @deepseek-ai/dsh-llm) ────────
 class HarnessError extends Error {
@@ -165,6 +171,65 @@ function sessionLog(session) {
 function sessionEventAt(session, seq) {
   if (typeof session.eventAt === "function") return session.eventAt(seq);
   return sessionLog(session)[seq];
+}
+
+// ── elided-body hydration ───────────────────────────────────────────────────
+// A restored Session keeps only its surface bodies verbatim; every shadowed
+// body is a stub carrying `data.elided`. The durable artifact still holds the
+// original, so recall and search read those bodies back through the persistence
+// service instead of rendering the stub.
+
+/** Seqs read back per persistence call, bounding one hydration's peak memory. */
+const HYDRATE_CHUNK = 2000;
+
+/** Whether one event carries a pruned body that must be read back from storage. */
+function isElidedEvent(event) {
+  const data = event?.data;
+  return data !== null && typeof data === "object" && data.elided === true;
+}
+
+/** The stored identity of a Session, or undefined when it has none. */
+function sessionIdentity(session) {
+  const id = session?.id ?? session?.header?.id;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+
+/** Read stored originals for the given seqs, chunked; an unreadable artifact yields no entries. */
+async function readStoredEvents(ctx, session, seqs) {
+  const out = new Map();
+  if (seqs.length === 0) return out;
+  const persistence = ctx.get("sessionPersistence");
+  if (persistence === undefined || typeof persistence.readEventSeqs !== "function") return out;
+  const ownId = sessionIdentity(session);
+  // A stub names the session whose artifact holds its original: its own, or the
+  // parent a fork inherited it from.
+  const groups = new Map();
+  for (const seq of seqs) {
+    const source = sessionEventAt(session, seq)?.data?.elidedFrom;
+    const id = typeof source === "string" && source.length > 0 ? source : ownId;
+    if (id === undefined) continue;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(seq);
+  }
+  for (const [id, list] of groups) {
+    for (let index = 0; index < list.length; index += HYDRATE_CHUNK) {
+      let stored;
+      try {
+        stored = await persistence.readEventSeqs(id, list.slice(index, index + HYDRATE_CHUNK));
+      } catch {
+        continue;
+      }
+      for (const [seq, event] of stored) out.set(seq, event);
+    }
+  }
+  return out;
+}
+
+/** Stored originals for those of the given seqs whose in-memory body is a stub. */
+async function hydrateSeqs(ctx, session, seqs) {
+  const elided = [];
+  for (const seq of seqs) if (isElidedEvent(sessionEventAt(session, seq))) elided.push(seq);
+  return readStoredEvents(ctx, session, elided);
 }
 
 // ── plugin:spill sibling projection ──────────────────────────────────────────
@@ -370,14 +435,14 @@ function windowBody(body, offset, limit) {
 }
 
 /** Recall the full original content of the requested seqs from one session. */
-function recallSession(session, selections, config) {
+function recallSession(session, selections, config, overrides) {
   const requested = expandSelections(selections);
   const entries = [];
   const seqs = [];
   let missing = 0;
   for (let index = 0; index < requested.length; index += 1) {
     const seq = requested[index];
-    const event = sessionEventAt(session, seq);
+    const event = overrides?.get(seq) ?? sessionEventAt(session, seq);
     if (event === undefined || event.seq !== seq) {
       missing += 1;
       entries.push({ seq, text: `[seq ${seq}: not found in this session]` });
@@ -562,8 +627,36 @@ function selectSnippets(perLine) {
   return { snippets: picked, omitted: total - picked.length };
 }
 
-/** Search one session's log for matching events, freshest first, as an index. */
-function searchSession(session, patternSource, config) {
+/** Match one event body against the compiled pattern; undefined when it does not match. */
+function matchEventBody(session, events, seq, event, matchAllPattern) {
+  // A spill sibling is matched against its decoded content so a needle buried
+  // in a spilled blob is found (and the model never saw it inline).
+  const spillBody = spillRecordBody(event);
+  let body;
+  let label;
+  if (spillBody !== undefined) {
+    body = spillBody;
+    label = spillRecordToolName(event) ?? "plugin:spill";
+  } else {
+    const message = typeof session.deriveEventMessage === "function" ? session.deriveEventMessage(event) : null;
+    body = message !== null
+      ? projectMessageText(message)
+      : `[${event.type}]\n${JSON.stringify(event.data ?? null)}`;
+    label = searchEventLabel(session, events, seq, event, message);
+  }
+  const { count, perLine } = bodyMatches(body, matchAllPattern);
+  if (count === 0) return undefined;
+  return { label, count, perLine };
+}
+
+/**
+ * Search one session's log for matching events, freshest first, as an index.
+ *
+ * Bodies still held in memory are matched directly; bodies pruned to stubs are
+ * read back from the durable artifact in chunks and matched there, so a search
+ * covers the whole log without materializing it.
+ */
+async function searchSession(ctx, session, patternSource, config) {
   const pattern = compileSearchPattern(patternSource);
   const matchAllPattern = new RegExp(pattern.source, `${pattern.flags}g`);
   const events = sessionLog(session);
@@ -571,36 +664,32 @@ function searchSession(session, patternSource, config) {
   let totalMatches = 0;
   let totalOccurrences = 0;
   let omitted = 0;
-  for (let seq = events.length - 1; seq >= 0; seq -= 1) {
-    const event = events[seq];
-    if (event === undefined || event.seq !== seq) continue;
-    // A spill sibling is matched against its decoded content so a needle buried
-    // in a spilled blob is found (and the model never saw it inline).
-    const spillBody = spillRecordBody(event);
-    let body;
-    let label;
-    if (spillBody !== undefined) {
-      body = spillBody;
-      label = spillRecordToolName(event) ?? "plugin:spill";
-    } else {
-      const message = typeof session.deriveEventMessage === "function" ? session.deriveEventMessage(event) : null;
-      body = message !== null
-        ? projectMessageText(message)
-        : `[${event.type}]\n${JSON.stringify(event.data ?? null)}`;
-      label = searchEventLabel(session, events, seq, event, message);
-    }
-    const { count, perLine } = bodyMatches(body, matchAllPattern);
-    if (count === 0) continue;
+  const record = (seq, event) => {
+    const matched = matchEventBody(session, events, seq, event, matchAllPattern);
+    if (matched === undefined) return;
     totalMatches += 1;
-    totalOccurrences += count;
-    const selected = selectSnippets(perLine);
+    totalOccurrences += matched.count;
+    const selected = selectSnippets(matched.perLine);
     omitted += selected.omitted;
-    const block = [`[seq ${seq}: ${label}] - ${count} match${count === 1 ? "" : "es"}`, ...selected.snippets];
+    const block = [`[seq ${seq}: ${matched.label}] - ${matched.count} match${matched.count === 1 ? "" : "es"}`, ...selected.snippets];
     // The marker alone states the cut: three snippets are listed above it, so
     // "how many of how many" would repeat what the reader can already count.
     if (selected.omitted > 0) block.push(` …(+${selected.omitted} more snippet${selected.omitted === 1 ? "" : "s"})`);
-    hits.push({ seq, kind: label, text: block.join("\n") });
+    hits.push({ seq, kind: matched.label, text: block.join("\n") });
+  };
+  const elidedSeqs = [];
+  for (let seq = events.length - 1; seq >= 0; seq -= 1) {
+    const event = events[seq];
+    if (event === undefined || event.seq !== seq) continue;
+    if (isElidedEvent(event)) {
+      elidedSeqs.push(seq);
+      continue;
+    }
+    record(seq, event);
   }
+  const stored = await readStoredEvents(ctx, session, elidedSeqs);
+  for (const [seq, event] of stored) record(seq, event);
+  hits.sort((left, right) => right.seq - left.seq);
   const lines = [
     `[search "${pattern.source}": ${totalMatches} matching event(s), ${totalOccurrences} match${totalOccurrences === 1 ? "" : "es"}]`,
     ...hits.map((hit) => hit.text)
@@ -669,12 +758,13 @@ function resolveConfig(config = {}) {
 }
 
 /** Shared execution of one typed recall request against the calling agent. */
-function executeRecall(exec, type, id, offset, limit) {
+async function executeRecall(ctx, exec, type, id, offset, limit) {
   const agent = exec.agent;
   if (agent === undefined) throw new HarnessError("recall requires a calling agent with a session", "RECALL_AGENT_REQUIRED");
   const { selections, errors } = resolveRecallReference(agent.session, type, id);
   if (errors.length > 0) throw new HarnessError(`invalid ${type} recall: ${errors.join("; ")}`, "RECALL_INVALID_SELECTION");
-  const recalled = recallSession(agent.session, selections, { offset, limit });
+  const overrides = await hydrateSeqs(ctx, agent.session, expandSelections(selections));
+  const recalled = recallSession(agent.session, selections, { offset, limit }, overrides);
   return {
     text: recalled.text,
     recalled: recalled.recalled,
@@ -686,7 +776,7 @@ function executeRecall(exec, type, id, offset, limit) {
 }
 
 /** Build the typed `recall` tool definition against one resolved config. */
-function defineRecallTool(resolved) {
+function defineRecallTool(ctx, resolved) {
   return {
     name: "recall",
     description: RECALL_DESCRIPTION,
@@ -714,7 +804,7 @@ function defineRecallTool(resolved) {
       required: ["type", "id"]
     },
     output: RECALL_OUTPUT,
-    execute: (args, exec) => executeRecall(exec, args.type, args.id, args.offset, args.limit),
+    execute: (args, exec) => executeRecall(ctx, exec, args.type, args.id, args.offset, args.limit),
     presentCall: (args) => ({
       card: "generic",
       title: "Recall events",
@@ -725,7 +815,7 @@ function defineRecallTool(resolved) {
 }
 
 /** Build the `search` (grep) tool definition against one resolved config. */
-function defineSearchTool(resolved) {
+function defineSearchTool(ctx, resolved) {
   return {
     name: "search",
     description: SEARCH_DESCRIPTION,
@@ -740,12 +830,12 @@ function defineSearchTool(resolved) {
       required: ["pattern"]
     },
     output: SEARCH_OUTPUT,
-    execute(args, exec) {
+    async execute(args, exec) {
       const agent = exec.agent;
       if (agent === undefined) throw new HarnessError("search requires a calling agent with a session", "RECALL_AGENT_REQUIRED");
       let result;
       try {
-        result = searchSession(agent.session, args.pattern, resolved);
+        result = await searchSession(ctx, agent.session, args.pattern, resolved);
       } catch (error) {
         if (error instanceof InvalidSearchPatternError) throw new HarnessError(error.message, "SEARCH_INVALID_PATTERN", { cause: error });
         throw error;
@@ -780,12 +870,12 @@ const RECALL_HINT_TEXT =
   "Folded `seq`/`result`/`checkpoint` content may be restored in full using tools `recall` by id or `search` by keyword — `search` returns an untruncated (seq N) index with a few snippets per match; don't guess. Large spilled outputs are recalled by seq; page them with recall's limit/offset. When a tool call you already made has been folded (its row reads `* name \"...\" (seq N -> result M)`), read that result back with `recall type=\"result\" id=\"M\"` instead of running the command again.";
 
 /** Execute one grep-based `/recall` request against the calling agent's session. */
-async function executeRecallCommand(invocation, appendPluginRecord) {
+async function executeRecallCommand(ctx, invocation, appendPluginRecord) {
   const pattern = String(invocation.rawInput ?? "").trim();
   if (pattern.length === 0) return { kind: "error", text: "Usage: /recall <keyword|regex>" };
   let result;
   try {
-    result = searchSession(invocation.agent.session, pattern, {});
+    result = await searchSession(ctx, invocation.agent.session, pattern, {});
   } catch (error) {
     if (error instanceof InvalidSearchPatternError) return { kind: "error", text: error.message };
     throw error;
@@ -849,14 +939,14 @@ function apply(ctx, config) {
   };
   ctx.effect(() => {
     const disposers = [
-      ctx.tools.register(defineRecallTool(resolved)),
-      ctx.tools.register(defineSearchTool(resolved)),
+      ctx.tools.register(defineRecallTool(ctx, resolved)),
+      ctx.tools.register(defineSearchTool(ctx, resolved)),
       ctx.commands.register({
         name: "recall",
         description: "Search earlier conversation history by keyword or regex",
         handler: async (invocation) => {
           const appendPluginRecord = await resolveAppendPluginRecord();
-          return executeRecallCommand(invocation, appendPluginRecord);
+          return executeRecallCommand(ctx, invocation, appendPluginRecord);
         }
       })
     ];
