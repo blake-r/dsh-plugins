@@ -523,11 +523,28 @@ function compileNodes(nodes, config) {
  * label/pointer here (the full fold recompiles the original frames later; see
  * consolidateTurn). Media blocks become recall links, mirroring
  * foldUserAttachments.
+ *
+ * The frame is emitted as a `user/message`, so every run of content carries a
+ * `[assistant]` / `[tool-result]` header: without it the model reads its own
+ * output as user speech and stops reproducing its own format. Headers follow
+ * the same convention as `compileNodes`.
  * @param nodes - ordered step nodes `{ seq, message }` ([assistant, ...results]).
  * @returns a single text content block, or null when nothing remains.
  */
 function compileIntermediate(nodes) {
   const parts = [];
+  let lastRole;
+  /** The header that opens a run of `role` content, or "" inside that run. */
+  const roleHeader = (role) => {
+    if (lastRole === role) return "";
+    lastRole = role;
+    return `[${role}]`;
+  };
+  /** Append one content line under its role header. */
+  const emit = (role, text) => {
+    const header = roleHeader(role);
+    parts.push(header.length > 0 ? `${header}\n${text}` : text);
+  };
   for (const node of nodes) {
     const message = node.message;
     if (message === null || message === undefined || message.content === undefined) continue;
@@ -537,14 +554,14 @@ function compileIntermediate(nodes) {
       if (block.type === "text") {
         const text = sanitize(block.text ?? "");
         if (text.trim().length === 0) continue;
-        parts.push(text);
+        emit("assistant", text);
         continue;
       }
       if (block.type === "tool-call") {
         const name = block.name ?? "unknown";
         const raw = block.arguments;
         const args = typeof raw === "string" ? raw : raw === undefined ? "" : JSON.stringify(raw);
-        parts.push(`[tool-call] ${name}${args.length > 0 ? ` ${args}` : ""}`);
+        emit("assistant", `[tool-call] ${name}${args.length > 0 ? ` ${args}` : ""}`);
         continue;
       }
       if (block.type === "image" || block.type === "document") {
@@ -554,7 +571,7 @@ function compileIntermediate(nodes) {
       if (block.type === "tool-result") {
         const text = sanitize(block.text ?? block.content ?? "");
         if (text.trim().length === 0) continue;
-        parts.push(text);
+        emit("tool-result", text);
         continue;
       }
       parts.push(`[${String(block.type)}] (${seqRef(node.seq)})`);
