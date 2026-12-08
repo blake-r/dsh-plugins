@@ -194,15 +194,6 @@
 // the UI uses DO account for the elide text, and the plugin's `saved N` log
 // line now does too.
 //
-// ── live-turn floor (`keepLiveTurns`, default 1) ────────────────────────────
-// A replacement is emitted as a `user/message`: `assistant/message` embeds its
-// own stream and cannot carry `sourceEventSeqs`, so it cannot be a surface
-// replacement. Folding every turn therefore leaves the request with no
-// assistant message and no structured tool call, the model sees its own output
-// only as user text and stops reproducing its own format. The newest
-// `keepLiveTurns` completed turns stay unfolded at `turn/end`; older turns fold
-// as before. `keepLiveTurns: 0` restores the previous fold-everything behavior.
-//
 // ── abnormal / reasoning-only turn behavior ─────────────────────────────────
 // Reasoning removal is owned by the `intermediateFold` flag: the intermediate
 // fold (when enabled) cleans the turn's reasoning during the run and keeps the
@@ -771,20 +762,12 @@ function apply(ctx, config = {}) {
     compactOnAbnormal: config.compactOnAbnormal === true,
     chunkTokens: requirePositiveInt(config.chunkTokens, 16384, "chunkTokens"),
     lockedChunks: requirePositiveInt(config.lockedChunks, 1, "lockedChunks"),
-    // Number of most recent completed turns kept unfolded at `turn/end`
-    // (default 1). A fold is emitted as a user message — `assistant/message`
-    // cannot carry `sourceEventSeqs`, so it cannot be a replacement — therefore
-    // folding every turn leaves the model with no live assistant turn and no
-    // structured tool call to continue from. Keeping the newest turn live costs
-    // one turn of tokens and preserves both.
-    keepLiveTurns: requireNonNegativeInt(config.keepLiveTurns, 1, "keepLiveTurns"),
     thresholdRatio: requireRatio(config.thresholdRatio, 0.8, "thresholdRatio"),
     headroomTokens: requireNonNegativeInt(config.headroomTokens, 65536, "headroomTokens")
   };
 
   const chunkTokens = resolvedConfig.chunkTokens;
   const lockedChunks = resolvedConfig.lockedChunks;
-  const keepLiveTurns = resolvedConfig.keepLiveTurns;
 
   /** The `source.micro` metadata of a plugin replacement, or null. */
   const checkpointMetaOf = (event) => {
@@ -800,39 +783,6 @@ function apply(ctx, config = {}) {
     const texts = message.content.filter((b) => b !== null && b.type === "text" && typeof b.text === "string");
     const joined = texts.map((b) => b.text).join("\n").trim();
     return joined.length > 0 ? joined : null;
-  };
-
-  /** The turn a surface node belongs to, or undefined when it carries none. */
-  const turnOfNode = (event) => {
-    if (event === undefined || event === null) return undefined;
-    const meta = checkpointMetaOf(event);
-    if (meta !== null && Number.isSafeInteger(meta.turn)) return meta.turn;
-    const data = event.data;
-    if (data !== null && data !== undefined && Number.isSafeInteger(data.turn)) return data.turn;
-    return undefined;
-  };
-
-  /**
-   * The turns kept unfolded at `turn/end`: the newest `keepLiveTurns` completed
-   * turns of the surface. Everything older folds as usual.
-   */
-  const liveTurnSet = (session) => {
-    const live = new Set();
-    if (keepLiveTurns === 0) return live;
-    const nodes = Array.from(session.surface.nodes);
-    for (let i = nodes.length - 1; i >= 0 && live.size < keepLiveTurns; i--) {
-      const event = session.eventAt ? session.eventAt(nodes[i]) : undefined;
-      const turn = turnOfNode(event);
-      if (turn !== undefined) live.add(turn);
-    }
-    return live;
-  };
-
-  /** True when any node of the run belongs to a turn kept live. */
-  const runIsLive = (run, liveTurns) => {
-    if (liveTurns.size === 0) return false;
-    for (const node of run) if (liveTurns.has(turnOfNode(node.event))) return true;
-    return false;
   };
 
   /** True for the nodes this plugin's own folds produced (any phase). */
@@ -1787,7 +1737,6 @@ function apply(ctx, config = {}) {
   const consolidateTurn = (session, turn) => {
     const nodes = Array.from(session.surface.nodes);
     if (nodes.length === 0) return false;
-    const liveTurns = liveTurnSet(session);
 
     // The consolidation boundary is the LAST full-compaction node — phase
     // "turn" or "session" (both are produced by a full fold that already dropped
@@ -1863,7 +1812,6 @@ function apply(ctx, config = {}) {
         return meta !== null && meta.mode === "intermediateFold" && Array.isArray(meta.shadowedSeqs) && meta.shadowedSeqs.length > 0;
       });
       if (!hasFoldable && !hasIntermediate) continue;
-      if (runIsLive(run, liveTurns)) continue;
 
       // Content follows full-fold semantics through the shared range compiler:
       // intermediate checkpoints are recompiled from their original frames,
@@ -1980,13 +1928,11 @@ function apply(ctx, config = {}) {
       if (consolidateTurn(session, opts.turn)) replaced = 1;
 
       if (replaced === 0) {
-        const liveTurns = liveTurnSet(session);
         for (const span of sessions) {
           if (spanOnlyReasoning(session, span)) {
             log("info", `session (seqs ${span[0]}-${span[span.length - 1]}) is reasoning-only; no compaction`);
             continue;
           }
-          if (runIsLive(span.map((seq) => ({ seq, event: session.eventAt ? session.eventAt(seq) : undefined })), liveTurns)) continue;
 
           // project each surface node to a message; skip non-projecting nodes.
           const shadowed = [];
