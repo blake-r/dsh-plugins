@@ -14,7 +14,8 @@
 //                        a `, fail` marker so the model still sees the call was
 //                        attempted and did not succeed.
 //   - tool results    -> every folded result row keeps a pointer line of its
-//                        own, `* tool-result (seq N)`; the body is never
+//                        own under its own tool name, `* bash result (seq N)`;
+//                        the body is never
 //                        inlined (removing it is what the fold is for — recall
 //                        recovers it), and the call row above carries
 //                        `-> result M` when the pair lies in the same fold. A
@@ -157,7 +158,7 @@
 // real result rows are `role: "tool"`, `content[0].type: "text"`). One helper,
 // `toolResultOf`, is the single detector: it feeds the call -> result map (so
 // call rows cite `-> result M` and result rows get their own
-// `* tool-result (seq N)` line) and the 3.5 back-off. Before this fix the map
+// `* <name> result (seq N)` line) and the 3.5 back-off. Before this fix the map
 // was empty, so the digest cited calls with no result pointer and 3.5 was blind
 // to results — the blindness that let a token-driven cut land inside a result
 // run (the corruption 3.10 now floors). The detector is digest-side only: the
@@ -260,6 +261,9 @@ function seqRef(seq) {
  * drop its key-field fallback entirely (the tool then labels only via a
  * model-authored `description`).
  */
+/** Longest tool-call label kept on a row; longer labels are cut with an ellipsis. */
+const MAX_LABEL_CHARS = 120;
+
 const DEFAULT_TOOL_KEY_ARG_FIELDS = Object.freeze({
   glob: Object.freeze(["pattern", "path"]),
   grep: Object.freeze(["pattern", "path"]),
@@ -314,6 +318,19 @@ function resolveToolKeyArgFields(config) {
  * @param keyArgFields - resolved `{ toolName: fieldNames }` map.
  */
 function toolCallLabel(block, keyArgFields) {
+  const label = rawToolCallLabel(block, keyArgFields);
+  if (label === undefined) return undefined;
+  const flat = label.replace(/\s+/g, " ").trim();
+  if (flat.length === 0) return undefined;
+  return flat.length > MAX_LABEL_CHARS ? `${flat.slice(0, MAX_LABEL_CHARS - 1)}…` : flat;
+}
+
+/**
+ * The untruncated label candidate of one tool-call block.
+ * @param block - the tool-call block.
+ * @param keyArgFields - resolved `{ toolName: fieldNames }` map.
+ */
+function rawToolCallLabel(block, keyArgFields) {
   if (block === null || typeof block !== "object") return undefined;
   const raw = block.arguments;
   if (typeof raw !== "string" || raw.length === 0) return undefined;
@@ -402,113 +419,143 @@ function toolResultOf(message) {
   return { callId: message.toolCallId, isError: message.isError === true };
 }
 
+/** The trailing recall pointer of one text row: `(seq N)`. */
+function refSuffix(seq) {
+  return `(${seqRef(seq)})`;
+}
+
 /**
- * Compile one ordered surface region into re-composed entry strings.
+ * One tool-call row, named after the tool:
+ * `* bash "Roll d20" (seq 12 -> result 13[, fail])`.
+ */
+function toolCallRow(seq, block, keyArgFields, index) {
+  const name = block.name ?? "unknown";
+  const label = toolCallLabel(block, keyArgFields);
+  const rendered = label === undefined ? name : `${name} "${label}"`;
+  const resultSeq = index.resultSeqByCallId.get(block.id);
+  const ref = resultSeq === undefined ? seqRef(seq) : `${seqRef(seq)} -> result ${resultSeq}`;
+  return `* ${rendered} (${ref}${index.failedCallIds.has(block.id) ? ", fail" : ""})`;
+}
+
+/** One tool-result row under its own tool name: `* bash result (seq 13[, fail])`. */
+function toolResultRow(name, seq, failed) {
+  return `* ${name} result (${seqRef(seq)}${failed ? ", fail" : ""})`;
+}
+
+/** One media row: `[image] (seq N)` / `[document] (seq N)` / `[type] (seq N)`. */
+function mediaRow(type, seq) {
+  return `[${type}] (${seqRef(seq)})`;
+}
+
+/**
+ * Build a replacement surface from one ordered region. This is THE builder of
+ * every fold frame — the full fold and the intermediate fold both go through it
+ * — so a frame carries one grammar whatever produced it:
+ *
+ *   - a run of content opens with its role line, `[user]` or `[assistant]`;
+ *   - user and assistant text keep their words verbatim plus `(seq N)`;
+ *   - a tool call is one row named after the tool,
+ *     `* bash "Roll d20" (seq 12 -> result 13[, fail])`;
+ *   - its answer is one row under the same tool name,
+ *     `* bash result (seq 13[, fail])`, body inlined only when asked for;
+ *   - media becomes a recall link, `[image] (seq N)`.
+ *
+ * Reasoning blocks are dropped unless asked for.
  * @param nodes - ordered `{ seq, message }` projections (message may be null).
  * @param config - resolved compiler configuration.
+ * @param options - `{ includeReasoning?, inlineResults? }`.
  * @returns `{ entries, stats }` where each entry is `{ seq, text, kind }` and
  *   `stats` counts the folded surface by kind: `tools` (tool-call rows),
- *   `results` (tool-result rows), `text` (assistant text rows), `media`
- *   (image/document/other links), and `reasoningRemoved` (reasoning blocks
- *   dropped because `includeReasoning` is off).
+ *   `results` (tool-result rows), `text` (user/assistant text rows), `media`
+ *   (image/document/other links), and `reasoningRemoved`.
  */
-function compileNodes(nodes, config) {
-  const includeReasoning = config.includeReasoning === true;
+function compileSurface(nodes, config, options = {}) {
+  const includeReasoning = options.includeReasoning === true;
+  const inlineResults = options.inlineResults === true;
   const keyArgFields = config.toolKeyArgFields ?? DEFAULT_TOOL_KEY_ARG_FIELDS;
   const stats = { tools: 0, results: 0, text: 0, media: 0, reasoningRemoved: 0 };
 
-  // map each tool call id -> seq of its result node (3.11 v4 detector), and
-  // track which calls failed (the v4 result message carries the structured
-  // `isError` flag, set by dsh-llm's createToolResultMessage and for
-  // interrupted calls by dsh-session). Failed calls get a `, fail` marker on
-  // their compacted row so the model still sees that the call was attempted and
-  // did not succeed — the result text itself is only pointed at.
-  const resultSeqByCallId = new Map();
-  const failedCallIds = new Set();
+  // call id -> answering seq / tool name / failure flag. The v4 detector above
+  // is the single source for both directions of the pair.
+  const index = { resultSeqByCallId: new Map(), failedCallIds: new Set(), nameByCallId: new Map() };
   for (const node of nodes) {
-    const result = toolResultOf(node.message);
-    if (result === null) continue;
-    resultSeqByCallId.set(result.callId, node.seq);
-    if (result.isError) failedCallIds.add(result.callId);
+    const message = node.message;
+    if (message === null || message === undefined || message.content === undefined) continue;
+    if (message.role === "assistant") {
+      for (const block of message.content) {
+        if (block !== null && block !== undefined && block.type === "tool-call" && typeof block.id === "string") {
+          index.nameByCallId.set(block.id, block.name ?? "unknown");
+        }
+      }
+    }
+    const answered = toolResultOf(message);
+    if (answered === null) continue;
+    index.resultSeqByCallId.set(answered.callId, node.seq);
+    if (answered.isError) index.failedCallIds.add(answered.callId);
   }
 
   const entries = [];
   let lastRole;
-  let open = false;
-
-  const roleHeader = (role) => {
-    if (!open || lastRole !== role) {
-      open = true;
-      lastRole = role;
-      return `[${role}]\n`;
-    }
-    return "";
+  /** The header opening a run of `role` content; "" while that run continues. */
+  const header = (role) => {
+    if (lastRole === role) return "";
+    lastRole = role;
+    return `[${role}]\n`;
   };
+  /** Append one content line under its role header. */
+  const push = (node, role, text, kind) => entries.push({ seq: node.seq, text: `${header(role)}${text}`, kind });
 
   for (const node of nodes) {
     const message = node.message;
     if (message === null || message === undefined || message.content === undefined) continue;
-    if (toolResultOf(message) !== null) {
-      // Every folded result row keeps a pointer of its own: the call row above
-      // carries `-> result M` when the pair lies in the same fold, and this line
-      // guarantees the row is recoverable when its call is outside the range (a
-      // call already folded in an earlier pass). The body is NOT inlined — that
-      // is exactly what the fold removes; recall is the way back to it.
-      entries.push({ seq: node.seq, text: `${roleHeader("assistant")}* tool-result (${seqRef(node.seq)})`, kind: "tool" });
+
+    const answered = toolResultOf(message);
+    if (answered !== null) {
+      // Every folded answer keeps a row of its own under its own tool name:
+      // recoverable even when its call lies outside this region.
+      const name = index.nameByCallId.get(answered.callId) ?? "tool";
+      push(node, "assistant", toolResultRow(name, node.seq, answered.isError), "tool");
       stats.results++;
-      continue;
-    }
-    if (message.role === "assistant") {
-      let header = "";
+      if (!inlineResults) continue;
       for (const block of message.content) {
-        if (block.type === "text") {
-          const text = sanitize(block.text ?? "");
-          if (text.trim().length === 0) continue;
-          header = roleHeader("assistant");
-          entries.push({ seq: node.seq, text: `${header}${text} (${seqRef(node.seq)})`, kind: "text" });
-          stats.text++;
-          continue;
-        }
-        if (block.type === "reasoning") {
-          if (!includeReasoning) {
-            stats.reasoningRemoved++;
-            continue;
-          }
-          const text = sanitize(block.text ?? "");
-          if (text.trim().length === 0) continue;
-          header = roleHeader("assistant");
-          entries.push({ seq: node.seq, text: `${header}${text} (${seqRef(node.seq)})`, kind: "reasoning" });
-          continue;
-        }
-        if (block.type === "tool-call") {
-          const nm = block.name ?? "unknown";
-          header = roleHeader("assistant");
-          const label = toolCallLabel(block, keyArgFields);
-          const rendered = label === undefined ? nm : `${nm} "${label}"`;
-          const resultSeq = resultSeqByCallId.get(block.id);
-          const ref = resultSeq === undefined ? seqRef(node.seq) : `${seqRef(node.seq)} -> result ${resultSeq}`;
-          const failed = failedCallIds.has(block.id) ? ", fail" : "";
-          entries.push({ seq: node.seq, text: `${header}* ${rendered} (${ref}${failed})`, kind: "tool" });
-          stats.tools++;
-          continue;
-        }
-        if (block.type === "image") {
-          header = roleHeader("assistant");
-          entries.push({ seq: node.seq, text: `${header}[image] (${seqRef(node.seq)})`, kind: "media" });
-          stats.media++;
-          continue;
-        }
-        if (block.type === "document") {
-          header = roleHeader("assistant");
-          entries.push({ seq: node.seq, text: `${header}[document] (${seqRef(node.seq)})`, kind: "media" });
-          stats.media++;
-          continue;
-        }
-        header = roleHeader("assistant");
-        entries.push({ seq: node.seq, text: `${header}[${String(block.type)}] (${seqRef(node.seq)})`, kind: "media" });
-        stats.media++;
+        if (block === null || block === undefined || block.type !== "text") continue;
+        const body = sanitize(block.text ?? "");
+        if (body.trim().length > 0) entries.push({ seq: node.seq, text: body.trim(), kind: "text" });
       }
       continue;
+    }
+
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const role = message.role;
+
+    for (const block of message.content) {
+      if (block === null || block === undefined) continue;
+
+      if (block.type === "reasoning") {
+        stats.reasoningRemoved++;
+        if (!includeReasoning || role !== "assistant") continue;
+        const thought = sanitize(block.text ?? "");
+        if (thought.trim().length === 0) continue;
+        push(node, role, `${thought.trim()} ${refSuffix(node.seq)}`, "reasoning");
+        continue;
+      }
+
+      if (block.type === "text") {
+        const text = sanitize(block.text ?? "");
+        if (text.trim().length === 0) continue;
+        push(node, role, `${text.trim()} ${refSuffix(node.seq)}`, "text");
+        stats.text++;
+        continue;
+      }
+
+      if (block.type === "tool-call") {
+        push(node, role, toolCallRow(node.seq, block, keyArgFields, index), "tool");
+        stats.tools++;
+        continue;
+      }
+
+      push(node, role, mediaRow(String(block.type), node.seq), "media");
+      stats.media++;
     }
   }
 
@@ -516,68 +563,25 @@ function compileNodes(nodes, config) {
 }
 
 /**
- * Build the INTERMEDIATE fold content (the instant reasoning removal): remove
- * ONLY the `reasoning` blocks, keep everything else fully visible — assistant
- * text verbatim, each tool call with its FULL arguments, and the tool result
- * text verbatim — as one plain-text user message. Nothing is collapsed to a
- * label/pointer here (the full fold recompiles the original frames later; see
- * consolidateTurn). Media blocks become recall links, mirroring
- * foldUserAttachments.
- *
- * The frame is emitted as a `user/message`, so every run of content carries a
- * `[assistant]` / `[tool-result]` header: without it the model reads its own
- * output as user speech and stops reproducing its own format. Headers follow
- * the same convention as `compileNodes`.
- * @param nodes - ordered step nodes `{ seq, message }` ([assistant, ...results]).
+ * The full fold: pointers only — calls and answers collapse to rows.
+ * @param nodes - ordered `{ seq, message }` projections.
+ * @param config - resolved compiler configuration.
+ */
+function compileNodes(nodes, config) {
+  return compileSurface(nodes, config);
+}
+
+/**
+ * The intermediate fold: the same rows as the full fold plus the verbatim
+ * answer bodies and no reasoning.
+ * @param nodes - ordered step nodes `{ seq, message }`.
+ * @param config - resolved compiler configuration.
  * @returns a single text content block, or null when nothing remains.
  */
-function compileIntermediate(nodes) {
-  const parts = [];
-  let lastRole;
-  /** The header that opens a run of `role` content, or "" inside that run. */
-  const roleHeader = (role) => {
-    if (lastRole === role) return "";
-    lastRole = role;
-    return `[${role}]`;
-  };
-  /** Append one content line under its role header. */
-  const emit = (role, text) => {
-    const header = roleHeader(role);
-    parts.push(header.length > 0 ? `${header}\n${text}` : text);
-  };
-  for (const node of nodes) {
-    const message = node.message;
-    if (message === null || message === undefined || message.content === undefined) continue;
-    for (const block of message.content) {
-      if (block === null || block === undefined) continue;
-      if (block.type === "reasoning") continue;
-      if (block.type === "text") {
-        const text = sanitize(block.text ?? "");
-        if (text.trim().length === 0) continue;
-        emit("assistant", text);
-        continue;
-      }
-      if (block.type === "tool-call") {
-        const name = block.name ?? "unknown";
-        const raw = block.arguments;
-        const args = typeof raw === "string" ? raw : raw === undefined ? "" : JSON.stringify(raw);
-        emit("assistant", `[tool-call] ${name}${args.length > 0 ? ` ${args}` : ""}`);
-        continue;
-      }
-      if (block.type === "image" || block.type === "document") {
-        parts.push(`[${block.type}] (${seqRef(node.seq)})`);
-        continue;
-      }
-      if (block.type === "tool-result") {
-        const text = sanitize(block.text ?? block.content ?? "");
-        if (text.trim().length === 0) continue;
-        emit("tool-result", text);
-        continue;
-      }
-      parts.push(`[${String(block.type)}] (${seqRef(node.seq)})`);
-    }
-  }
-  const text = normalizeWhitespace(parts.join("\n"));
+function compileIntermediate(nodes, config) {
+  const { entries } = compileSurface(nodes ?? [], config ?? {}, { inlineResults: true });
+  if (entries.length === 0) return null;
+  const text = normalizeWhitespace(entries.map((entry) => entry.text).join("\n"));
   if (text.length === 0) return null;
   return [{ type: "text", text }];
 }
@@ -1601,7 +1605,7 @@ function apply(ctx, config = {}) {
       if (segments.length === 0) return;
 
       for (const shadowed of segments) {
-        const blocks = compileIntermediate(shadowed);
+        const blocks = compileIntermediate(shadowed, resolvedConfig);
         // Nothing to emit for this run: there is no content to lose by letting
         // the boundary advance past it, so keep draining the later runs.
         if (blocks === null || blocks.length === 0) continue;
