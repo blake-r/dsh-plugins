@@ -958,7 +958,10 @@ function apply(ctx, config) {
   // compacted content is restorable via recall/search (see header comment).
   ctx.on("system-prompt/assemble", async (assembly, _context, next) => {
     if (Array.isArray(assembly.sections)) {
-      assembly.sections.push({ name: "recall-hint", text: RECALL_HINT_TEXT });
+      // `order` must be finite: the session store snapshots events with strict
+      // JSON rules since 0.3.0, and an undefined order makes the whole
+      // system/message event unserializable. 10300 keeps the hint last.
+      assembly.sections.push({ name: "recall-hint", text: RECALL_HINT_TEXT, order: 10300 });
     }
     return next();
   });

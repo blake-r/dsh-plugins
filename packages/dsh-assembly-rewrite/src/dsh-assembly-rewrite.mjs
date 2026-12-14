@@ -77,7 +77,18 @@ function apply(ctx, config) {
           const filtered = list.filter((s) => s.name !== target);
           const anchor = typeof cfg.before === "string" ? cfg.before : typeof cfg.after === "string" ? cfg.after : null;
           const idx = anchor === null ? -1 : filtered.findIndex((s) => s.name === anchor);
-          const entry = { name: target, text: cfg.text };
+          // `order` must be a finite number: the session store snapshots events
+          // with strict JSON rules since 0.3.0, and an undefined order makes the
+          // whole system/message event unserializable. Inherit the anchor's
+          // order, else fall back to the last section's, else 0.
+          const inherited =
+            idx >= 0
+              ? filtered[idx].order
+              : filtered.length > 0
+                ? filtered[filtered.length - 1].order
+                : 0;
+          const order = Number.isFinite(inherited) ? inherited : 0;
+          const entry = { name: target, text: cfg.text, order };
           if (idx < 0) {
             filtered.push(entry);
           } else if (typeof cfg.before === "string") {

@@ -35,10 +35,11 @@
     "@deepseek-ai/cordis": "^4.0.2"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5"
+    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.2"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.3.0-rc <0.4"
   },
   "license": "MIT"
 }
