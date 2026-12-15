@@ -847,8 +847,10 @@ export function apply(ctx) {
     { className: "rss-heroDock" },
     React.createElement(renderSwitcher, props)
   );
+  // Order -9 keeps the switcher right of the session-panel entry (-10, the
+  // background-jobs island) and left of the schedule catalog (-5).
   slots.inject("conversation.session.header.utilities", () => slots.register(
-    { name: "conversation.session.header.utilities", id: "recent-sessions-switcher", order: -20 },
+    { name: "conversation.session.header.utilities", id: "recent-sessions-switcher", order: -9 },
     renderSwitcher
   ));
   slots.inject("conversation.input.dock", () => slots.register(
