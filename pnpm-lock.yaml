@@ -47,12 +47,6 @@ importers:
         specifier: ^4.0.2
         version: 4.2.0
 
-  packages/dsh-client-ui-lean-team:
-    dependencies:
-      '@deepseek-ai/cordis':
-        specifier: ^4.0.2
-        version: 4.2.0
-
   packages/dsh-client-ui-recent-sessions-switcher:
     dependencies:
       '@deepseek-ai/cordis':
