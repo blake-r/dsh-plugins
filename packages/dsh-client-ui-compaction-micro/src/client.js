@@ -36,6 +36,11 @@
 // `conversation.chat.node` keyed slot. No change to dsh-compaction-micro is
 // required: visualization lives entirely here.
 //
+// The same v4 lifecycle makes the built-in marker claim every micro fold: it
+// matches `compaction/start|summary|end` by `compactionId`, and a fold that
+// lands no standard checkpoint leaves it rendering a permanent progress row —
+// "compact / Completed" — beside this marker. That row is suppressed below.
+//
 // lib/client.js is GENERATED from this file by `npm run build`
 // (scripts/build.mjs): the body below is wrapped in the client-modules bundle
 // format (window.__ModuleLoader__.load({ id, factory })) with `react` and
@@ -247,6 +252,72 @@ const microCompactionDefinition = {
   buildViewNode: microCompactionNode
 };
 
+// ── built-in progress-row suppression ───────────────────────────────────────
+// The built-in chat compaction Definition (kind "compaction") claims every
+// compaction lifecycle by its `compactionId` and renders a progress row until a
+// standard checkpoint lands. A micro fold brackets its summary with that
+// lifecycle — the v4 log format requires it — but lands a plugin checkpoint the
+// built-in never recognizes, so the progress row stays forever.
+//
+// The Definition registry owns one Definition per kind and hands its disposer to
+// the registering plugin, so there is no unregister or override hook. The
+// built-in Definition is therefore wrapped in place: its `buildViewNode` returns
+// null for a Context whose only evidence is a micro summary with no standard
+// checkpoint, and delegates every other Context unchanged. A frozen Definition
+// keeps upstream rendering (the duplicate row returns, nothing breaks).
+const COMPACT_CHECKPOINT_KIND = "compact-checkpoint";
+
+const isMicroSummaryEvent = (event) => {
+  if (event === null || typeof event !== "object") return false;
+  if (event.type !== "compaction/summary") return false;
+  const data = event.data;
+  if (data === null || typeof data !== "object") return false;
+  return data.shadowedSeqs !== undefined
+    && data.summary === undefined
+    && data.provider === undefined
+    && data.model === undefined;
+};
+
+const isStandardCheckpointEvent = (event) => {
+  if (event === null || typeof event !== "object") return false;
+  if (event.type !== "user/message") return false;
+  const data = event.data;
+  if (data === null || typeof data !== "object") return false;
+  const source = data.source;
+  return source !== null && typeof source === "object" && source.kind === COMPACT_CHECKPOINT_KIND;
+};
+
+const wrappedDefinitions = new WeakSet();
+
+/**
+ * Wrap the built-in chat compaction Definition so a micro fold renders this
+ * plugin's marker alone. Idempotent per Definition object; re-run on every
+ * registry change so a reloaded chat bundle is wrapped again.
+ * @param events - the uiConversation Definition registry.
+ */
+const suppressMicroProgressRows = (events) => {
+  for (const definition of events.entries()) {
+    if (definition.kind !== "compaction" || definition.target !== "chat") continue;
+    if (wrappedDefinitions.has(definition)) continue;
+    const build = definition.buildViewNode;
+    if (typeof build !== "function") continue;
+    wrappedDefinitions.add(definition);
+    const wrapped = function (context) {
+      const matches = context !== null && typeof context === "object" && Array.isArray(context.matches)
+        ? context.matches
+        : [];
+      if (!matches.some((match) => isStandardCheckpointEvent(match.event))
+        && matches.some((match) => isMicroSummaryEvent(match.event))) return null;
+      return build.call(this, context);
+    };
+    try {
+      definition.buildViewNode = wrapped;
+    } catch {
+      // Frozen Definition: leave upstream rendering in place.
+    }
+  }
+};
+
 /**
  * Renderer for the `conversation.chat.node` keyed slot. Reads the marker facts
  * off the routed node and shows a compact one-line row.
@@ -274,6 +345,11 @@ export function apply(ctx) {
   const { slots, uiConversation, locale } = ctx;
   ctx.effect(() => locale.register(NS, { en, ru }), "compaction-micro: dictionaries");
   uiConversation.events.register(microCompactionDefinition);
+  ctx.effect(() => {
+    const events = uiConversation.events;
+    suppressMicroProgressRows(events);
+    return events.subscribe(() => suppressMicroProgressRows(events));
+  }, "compaction-micro: built-in compaction row suppression");
   slots.inject("conversation.chat.node", () => slots.register(
     { name: "conversation.chat.node", key: "micro-compaction", locale: NS },
     MarkerView
