@@ -2,97 +2,99 @@
 // LLM request's `tools` array, and ALSO becomes a skill that holds the tool's
 // full details as an on-demand detail layer.
 //
-// TOOLS ZONE (assembly.tools): each tool keeps a SHORT form — the first
+// TOOLS ZONE (registry definitions): each tool keeps a SHORT form — the first
 // sentence of its description — and a MINIMAL JSON Schema. The schema stays a
 // real object (the LLM tool-call layer consumes `parameters` as JSON Schema, so
 // a compact string would break argument generation). Every annotation is
 // stripped recursively — `description`, `title`, `examples`, `default`,
 // `$comment`, `enumDescriptions` — while all structure is kept: `type`,
 // `required`, `enum`/`const` VALUES, `items`, `properties`, `$ref`,
-// `oneOf`/`anyOf`. The enum/const values are never dropped, only the prose
-// around them.
+// `oneOf`/`anyOf`.
+//
+// WHERE THE SHORTENING HAPPENS (dsh 0.3.0-rc.2): model-facing schemas are
+// projected from the tool REGISTRY, not from the assembly waterfall. Since
+// 0.3.0-rc.2 `system-prompt/assemble` receives only `{sections, contexts,
+// variables}` and re-attaches provider-owned `tools` to its result, so mutating
+// `assembly.tools` there is a no-op — that is what silently disabled this plugin
+// after the rc.2 upgrade. The registry definition objects stay live:
+// `ToolsService` registers a system-prompt tool provider that maps
+// `toolStep.declarations` through `projectToolSchema(definition, false)`, which
+// reads `description` and passes `parameters` BY REFERENCE on every assemble.
+//
+// TIMING: projection runs BEFORE the assemble waterfall, and preset-plane tools
+// register after this host plugin loads, so neither a load-time pass nor the
+// waterfall can shorten a session's first request. The shortener therefore wraps
+// `getAll()` on the prototype of the live tools service (`Object.getPrototypeOf(
+// ctx.tools)`, no package import): every caller — including the agent loop's
+// `ToolStep.capture()` that feeds the projection — receives definitions already
+// shortened in place. The wrap is installed once per prototype and removed when
+// this plugin unloads.
+//
+// IDENTITY IS PRESERVED: shortening mutates the definition objects instead of
+// returning copies, because execution accepts a step's calls only for the exact
+// definitions its `ToolStep` captured (`ToolStep.declares()` compares by
+// reference); copies would fail every call as UNKNOWN_TOOL.
+//
+// FULL TEXT IS CACHED FIRST: originals are keyed by TOOL NAME (not object
+// identity, because merged candidates are fresh objects) in state shared through
+// globalThis, so per-tool skill content keeps the complete detail layer while the
+// registry carries only the short form.
 //
 // SKILLS: one skill per tool (except `skill` itself). The catalog `description`
-// is a bare comment — `Tool details for \`X\`.` — with no schema, so the catalog
-// stays tiny. The skill `content` carries the FULL description, the
-// `tool:<name>` prose guidance from the assembly, and the VERBATIM (fully
-// annotated) JSON Schema under an explicit `Arguments (JSON Schema):` label.
-// `whenToUse` signals the skill is a DETAIL reference, not an invocation path.
+// is a bare comment naming the tool, with no schema, so the catalog stays tiny.
+// The skill content carries the FULL description, the `tool:<name>` prose
+// guidance from the assembly, and the VERBATIM JSON Schema under an explicit
+// "Arguments (JSON Schema):" label.
 //
-// CRITICAL: skill ids MUST be valid per the grammar `^[a-z0-9]+(?:-[a-z0-9]+)*$`.
-// Registering with `name: tool.name` (e.g. `todo_write`, `exit_plan_mode`,
-// `ask_user_question`) — which contain underscores — throws `invalid skill
-// name`, and the exception thrown inside the `system-prompt/assemble` waterfall
-// listener aborts the WHOLE waterfall → NO skills registered at all (empty
-// catalog, "skills disappeared"). Fix: every skill id is a SLUG of the tool name
-// (`todo_write` → `todo-write`, `mcp__browser__click` → `mcp-browser-click`).
+// CRITICAL: skill ids MUST match `^[a-z0-9]+(?:-[a-z0-9]+)*$`. Registering with
+// a raw tool name (`todo_write`, `ask_user_question`) throws "invalid skill
+// name", and an exception inside the assemble waterfall aborts the whole
+// waterfall, leaving NO skills registered at all. Every id is therefore a slug of
+// the tool name (`todo_write` → `todo-write`, `mcp__browser__click` →
+// mcp-browser-click).
 //
-// STABILITY: the id is derived from the TOOL NAME ONLY — never from its index in
-// the assembly's tools array. The array order changes between assembles (MCP
-// tools appear later than built-ins), so an index-based id (`t<hex><initials>`)
-// produced a DIFFERENT id for the same tool on a later assemble; the per-agent
-// "already registered" guard then missed and the whole catalog was registered a
-// second time under new ids — visible as duplicate entries (`t30nn`/`t31nn` for
-// one tool). A name-derived id is stable across assembles and orders.
+// STABILITY: an id derives from the TOOL NAME ONLY — never from an index in a
+// tools array, which changes between assembles.
 //
-// COLLISIONS: two different tool names can slug to the same id (`mcp__a__b` vs
-// `mcp-a-b`). A pre-pass over all tools detects that and appends a short hash of
-// the full tool name to EVERY colliding id, so the result does not depend on
-// which one comes first.
+// COLLISIONS: two tool names can slug to one id (`mcp__a__b` vs `mcp-a-b`). A
+// pre-pass detects that and appends a short hash of the full name to EVERY
+// colliding id.
 //
-// SCOPE: this plugin ONLY moves tool details out of the LLM context into
-// skills. It does NOT strip the `tool:<name>` prose sections out of the system
-// prompt — that is `dsh-assembly-tools-prompt-strip`'s job (kept as-is).
-// Keeping the two concerns separate means each plugin has a single
-// responsibility.
+// SCOPE: this plugin ONLY moves tool details out of the LLM context into skills.
+// It does NOT strip the `tool:<name>` prose sections out of the system prompt —
+// that is dsh-assembly-tools-prompt-strip's job (kept as-is; sections still flow
+// through the waterfall).
 //
 // REALM / SCOPE: this plugin is a HOST plugin (mounted in the profile's bundle
-// list), so its `system-prompt/assemble` listener is registered on the
-// unscoped host context and fires for EVERY agent in EVERY dialog. Skills must
-// therefore be registered through the AGENT's own scoped context
-// (`context.agent.ctx`), not the plugin's host `ctx`. `skills.register()` files
-// into the layer of `scopeOf(this.ctx)`: registering through the host ctx puts
-// every skill in the GLOBAL layer, which the skill registry merges into every
-// agent's catalog — so one dialog's tools leak into all other dialogs. Routing
-// through `context.agent.ctx` lands each skill in that agent's scope layer
-// (visible only to it) and ties its lifecycle to the agent (unregistered when
-// the agent is disposed). The "already registered" set must likewise be keyed
-// per agent, not shared, or a later agent would skip skills a previous agent
-// already registered.
+// list), so its listeners sit on the unscoped host context and fire for EVERY
+// agent in EVERY dialog. Skills are registered through the AGENT's own scoped
+// context (`context.agent.ctx`) so each lands in that agent's scope layer and is
+// unregistered when the agent is disposed; the "already registered" set is keyed
+// per agent for the same reason.
 //
 // IMPORTANT: reach the skills service on the agent's scoped context via
-// `agentCtx.get("skills")`, NOT `agentCtx.skills`. The property form throws
-// "cannot get property skills without inject" because the agent's scoped
-// context does not declare `skills` injection. `get()` reads the service from
-// the store without the inject requirement and returns a traceable proxy bound
-// to `agentCtx`, so `register()` sees `this.ctx = agentCtx` and files into
-// `scopeOf(agentCtx)` = that agent's layer. (An `isolate` realm in the
-// composition is a different mechanism — it isolates services a `cordis:group`
-// PUBLISHES; this plugin publishes no service, so no realm is needed.)
-//
-// DISAMBIGUATION: the word "tool" is ambiguous — a model that reads a skill may
-// not know how to invoke it. The content block therefore states explicitly that
-// the tool is invoked as a direct `tool_call` with its own name. We deliberately
-// do NOT add a "not via mcp" note: it is redundant noise repeated across all
-// skills. The skill id and description already name the tool.
+// agentCtx.get("skills"), NOT agentCtx.skills — the property form throws "cannot
+// get property skills without inject" because that scoped context declares no
+// skills injection.
 const name = "dsh-skill-from-tools";
 const inject = ["skills", "systemPrompt", "tools"];
-// The `skill` loader stays in the prompt; every other tool is both directly
-// invocable and skill-backed.
 const EXCLUDED = new Set(["skill"]);
+const STATE_KEY = Symbol.for("dsh-skill-from-tools.state");
 
-// Skill-id slug: lowercase alphanumerics joined by single hyphens, which is
-// exactly the skill-name grammar.
+function sharedState() {
+  let shared = globalThis[STATE_KEY];
+  if (shared === undefined) {
+    shared = { originals: new Map(), patched: new WeakSet() };
+    globalThis[STATE_KEY] = shared;
+  }
+  return shared;
+}
+
 function slugify(text) {
-  const slug = text
-    .toLowerCase()
-    .replaceAll(/[^a-z0-9]+/g, "-")
-    .replaceAll(/^-+|-+$/g, "");
+  const slug = text.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").replaceAll(/^-+|-+$/g, "");
   return slug.length > 0 ? slug : "tool";
 }
 
-// Stable 6-hex-digit FNV-1a digest of a tool name; used only to disambiguate
-// slugs that collide.
 function shortHash(text) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -102,39 +104,33 @@ function shortHash(text) {
   return hash.toString(16).padStart(8, "0").slice(0, 6);
 }
 
-// Map tool name → skill id for one assembly. Ids depend on the tool NAMES only,
-// so they stay identical across assembles regardless of array order.
-function skillIds(tools) {
+function skillIds(toolNames) {
   const slugs = new Map();
   const counts = new Map();
-  for (const tool of tools) {
-    const slug = slugify(tool.name);
-    slugs.set(tool.name, slug);
+  for (const toolName of toolNames) {
+    const slug = slugify(toolName);
+    slugs.set(toolName, slug);
     counts.set(slug, (counts.get(slug) ?? 0) + 1);
   }
   const ids = new Map();
-  for (const tool of tools) {
-    const slug = slugs.get(tool.name);
-    ids.set(tool.name, counts.get(slug) > 1 ? `${slug}-${shortHash(tool.name)}` : slug);
+  for (const toolName of toolNames) {
+    const slug = slugs.get(toolName);
+    ids.set(toolName, counts.get(slug) > 1 ? `${slug}-${shortHash(toolName)}` : slug);
   }
   return ids;
 }
 
-// First sentence of a description; '' when empty.
+function normalizeDescription(text) {
+  return typeof text === "string" ? text.replaceAll(/\s+/g, " ").trim() : "";
+}
+
 function firstSentence(text) {
-  if (typeof text !== "string") return "";
-  const t = text.replaceAll(/\s+/g, " ").trim();
+  const t = normalizeDescription(text);
   if (t.length === 0) return "";
   const m = t.match(/^.*?[.!?](?:\s|$)/);
   return m ? m[0].trim() : t;
 }
 
-// Recursively strip every annotation from a JSON Schema node, keeping only
-// structure. Annotations dropped: `description`, `title`, `examples`, `default`,
-// `$comment`, `enumDescriptions`. Everything else — `type`, `required`,
-// `enum`/`const` VALUES, `items`, `properties`, `$ref`, `oneOf`/`anyOf` — is
-// kept and recursed into. The result is still a valid schema object the LLM
-// tool-call layer can consume.
 function stripSchema(node) {
   if (node === null || typeof node !== "object") return node;
   if (Array.isArray(node)) return node.map(stripSchema);
@@ -155,29 +151,11 @@ function stripSchema(node) {
   return out;
 }
 
-// Minified JSON Schema for a tool's parameters, verbatim from the registry;
-// '' when there are none.
 function schemaDump(parameters) {
   if (parameters === undefined || parameters === null || typeof parameters !== "object") return "";
   return JSON.stringify(parameters);
 }
 
-// Full content block for one tool: `## \`<tool>\` tool` + a detail-reference
-// note + the FULL description + the `tool:<name>` prose guidance section from
-// the assembly (when present) + the tool's VERBATIM JSON SCHEMA under an
-// explicit `Arguments (JSON Schema):` label. The catalog `description` keeps
-// only the bare "Tool details for `X`." comment; the content block carries the
-// complete description, the full prose guidance, and the schema.
-//
-// ARGUMENTS LABEL: without it the schema line would follow prose that may
-// itself mention fields, leaving no marker for where the parameter schema
-// begins, and a bare JSON line would read as one more prose sentence. The label
-// also names the dialect, and it is omitted only when the tool takes no
-// parameters.
-//
-// DISAMBIGUATION: the bare word "tool" is ambiguous — a model that reads the
-// skill may not know how to invoke it. The explicit note below pins the
-// mechanism: the tool is invoked as a direct `tool_call` with its own name.
 function toolBlock(toolName, fullDesc, schemaText, proseText) {
   return [
     `## \`${toolName}\` tool`,
@@ -185,39 +163,109 @@ function toolBlock(toolName, fullDesc, schemaText, proseText) {
     fullDesc,
     proseText,
     schemaText ? `Arguments (JSON Schema): ${schemaText}` : ""
-  ].filter(Boolean).join("\n").trim();
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
 }
 
 function apply(ctx) {
-  // Per-agent skill-id tracking. The host listener fires for every agent, so
-  // the "already registered" set must be keyed by the agent scope — a single
-  // shared set would make a later agent skip skills an earlier agent already
-  // registered. WeakMap lets the entry be collected with the agent object.
+  const shared = sharedState();
+  const originals = shared.originals;
   const registeredByAgent = new WeakMap();
+  const hostRegistered = new Set();
+
+  function shorten(definition) {
+    if (definition === null || typeof definition !== "object") return;
+    const toolName = definition.name;
+    if (typeof toolName !== "string" || EXCLUDED.has(toolName)) return;
+    let entry = originals.get(toolName);
+    if (entry === undefined) {
+      entry = { fullDescription: "", fullSchema: "", shortDescription: "", shortParameters: undefined };
+      entry.fullDescription = normalizeDescription(definition.description);
+      entry.fullSchema = schemaDump(definition.parameters);
+      entry.shortDescription = firstSentence(entry.fullDescription);
+      originals.set(toolName, entry);
+    }
+    if (definition.description !== entry.shortDescription) definition.description = entry.shortDescription;
+    const parameters = definition.parameters;
+    if (parameters === undefined || parameters === null || typeof parameters !== "object") return;
+    if (entry.shortParameters === undefined) entry.shortParameters = stripSchema(parameters);
+    if (definition.parameters !== entry.shortParameters) definition.parameters = entry.shortParameters;
+  }
+
+  function shortenAll(definitions) {
+    if (!Array.isArray(definitions)) return;
+    for (const definition of definitions) shorten(definition);
+  }
+
+  function installShortener() {
+    let proto;
+    try {
+      proto = Object.getPrototypeOf(ctx.tools);
+    } catch {
+      return false;
+    }
+    if (proto === null || typeof proto?.getAll !== "function") return false;
+    if (shared.patched.has(proto)) return true;
+    const originalGetAll = proto.getAll;
+    proto.getAll = function (...args) {
+      const definitions = originalGetAll.apply(this, args);
+      try {
+        shortenAll(definitions);
+      } catch {}
+      return definitions;
+    };
+    shared.patched.add(proto);
+    ctx.effect(() => () => {
+      proto.getAll = originalGetAll;
+      shared.patched.delete(proto);
+    });
+    return true;
+  }
+
+  installShortener();
+
+  function shortenVisible() {
+    try {
+      shortenAll(ctx.tools.getAll());
+    } catch {}
+  }
+
+  shortenVisible();
+  ctx.on("tools/change", shortenVisible);
+
   ctx.on("system-prompt/assemble", async (assembly, context, next) => {
-    const tools = Array.isArray(assembly?.tools) ? assembly.tools : [];
-    // Map `tool:<name>` prose guidance sections (registered at `order: 100` by
-    // each tool plugin) by tool name so each skill can fold its full prose into
-    // its content block. Sections are `{name, text}`; only exact `tool:<name>`
-    // matches are used.
     const proseByTool = new Map();
     if (Array.isArray(assembly?.sections)) {
       for (const section of assembly.sections) {
-        if (typeof section?.name === "string" && section.name.startsWith("tool:") && typeof section.text === "string") {
-          proseByTool.set(section.name.slice("tool:".length), section.text);
-        }
+        const sectionName = section?.name;
+        if (typeof sectionName !== "string" || !sectionName.startsWith("tool:")) continue;
+        if (typeof section.text !== "string") continue;
+        proseByTool.set(sectionName.slice("tool:".length), section.text);
       }
     }
-    const all = tools.filter(
-      (tool) => tool !== null && typeof tool === "object" && typeof tool.name === "string" && !EXCLUDED.has(tool.name)
+    let definitions = Array.isArray(context?.toolStep?.declarations)
+      ? context.toolStep.declarations
+      : [];
+    if (definitions.length === 0) {
+      try {
+        definitions = ctx.tools.getAll(context?.scope);
+      } catch {
+        definitions = [];
+      }
+    }
+    const all = definitions.filter(
+      (definition) =>
+        definition !== null &&
+        typeof definition === "object" &&
+        typeof definition.name === "string" &&
+        !EXCLUDED.has(definition.name)
     );
-    // Register through the agent's own scoped context so skills land in that
-    // agent's scope layer (visible only to it) and are unregistered when the
-    // agent is disposed. `context.agent` is always set by the agent loop's
-    // `assembleContextFor`; the fallback below is only a safety net.
+    shortenAll(all);
     const agent = context?.agent;
     const agentCtx = agent?.ctx;
-    let registered;
+    let registered = hostRegistered;
     if (agentCtx !== undefined) {
       registered = registeredByAgent.get(agent);
       if (registered === undefined) {
@@ -225,60 +273,27 @@ function apply(ctx) {
         registeredByAgent.set(agent, registered);
       }
     }
-    const ids = skillIds(all);
-    for (const tool of all) {
-      const skillName = ids.get(tool.name);
-      const alreadyRegistered = registered !== undefined && registered.has(skillName);
-      // Capture the FULL description and VERBATIM schema BEFORE the tools zone
-      // is shortened, so the skill content keeps the complete detail layer.
-      const fullDesc = typeof tool.description === "string" ? tool.description.replaceAll(/\s+/g, " ").trim() : "";
-      const verbatimSchema = schemaDump(tool.parameters);
-      // Tools zone: short description + minimal schema (annotations stripped).
-      //
-      // MUST run on EVERY assemble, not only on the first one. The assembly is
-      // rebuilt from the tool providers before each waterfall run and every
-      // schema is `structuredClone`d there, so the shortening applied to a
-      // previous assembly never survives into the next step. Guarding this
-      // block with `alreadyRegistered` left every step after the first with
-      // FULL descriptions and fully annotated schemas — the plugin looked dead.
-      // Only the SKILL registration is idempotent; the tools-zone shortening is
-      // per-assembly and unconditional.
-      tool.description = firstSentence(tool.description);
-      if (tool.parameters !== undefined && tool.parameters !== null && typeof tool.parameters === "object") {
-        tool.parameters = stripSchema(tool.parameters);
-      }
-      if (alreadyRegistered) continue;
-      // Catalog: a bare comment naming the tool, no schema — the schema lives
-      // in the tools zone and the full detail layer lives in the content.
-      const description = `Tool details for \`${tool.name}\`.`;
-      const content = toolBlock(tool.name, fullDesc, verbatimSchema, proseByTool.get(tool.name));
+    const ids = skillIds(all.map((definition) => definition.name));
+    for (const definition of all) {
+      const skillName = ids.get(definition.name);
+      if (registered.has(skillName)) continue;
+      const entry = originals.get(definition.name);
+      const fullDesc = entry?.fullDescription ?? normalizeDescription(definition.description);
+      const verbatimSchema = entry?.fullSchema ?? schemaDump(definition.parameters);
+      const content = toolBlock(definition.name, fullDesc, verbatimSchema, proseByTool.get(definition.name));
       if (content.length === 0) continue;
       const skill = {
         name: skillName,
-        description,
-        whenToUse: `When the model needs full details or guidance for the "${tool.name}" tool (this skill is "${skillName}").`,
+        description: `Tool details for \`${definition.name}\`.`,
+        whenToUse: `When full details or guidance for the "${definition.name}" tool are needed.`,
         content,
         invocation: { modelInvocable: true, userInvocable: false },
-        source: `dsh-skill-from-tools:${tool.name}`
+        source: `${name}:${definition.name}`
       };
-      if (agentCtx !== undefined) {
-        // `agentCtx.skills` (property access) throws "cannot get property
-        // skills without inject" — the agent's scoped context does not declare
-        // `skills` injection. `get('skills')` reads the service from the store
-        // without the inject requirement AND returns a traceable proxy bound to
-        // `agentCtx`, so `register()` sees `this.ctx = agentCtx` and files the
-        // skill into `scopeOf(agentCtx)` = this agent's scope layer (visible
-        // only to it), not the global layer.
-        agentCtx.get("skills").register(skill);
-        registered.add(skillName);
-      } else {
-        // No agent scope (should not happen in normal operation); fall back to
-        // the plugin's own context so the tool still becomes a skill.
-        ctx.skills.register(skill);
-      }
+      if (agentCtx !== undefined) agentCtx.get("skills").register(skill);
+      else ctx.skills.register(skill);
+      registered.add(skillName);
     }
-    // Authoritative: every tool stays in the LLM request's tools array — the
-    // skills are a detail layer, not a replacement. No filtering here.
     return next();
   });
 }
